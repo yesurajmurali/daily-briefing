@@ -1,0 +1,319 @@
+"""Profile configuration.
+
+Everything language-, level-, brand- or jurisdiction-specific lives in
+``profiles/<profile_id>.yaml``. Python code only ever reads these models.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SLUG = re.compile(r"^[a-z][a-z0-9_]*$")
+
+PROFILES_DIR_ENV = "DAILYBRIEFING_PROFILES_DIR"
+
+
+class ConfigError(ValueError):
+    """Raised when a profile cannot be loaded or is invalid."""
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _check_env_name(value: str | None) -> str | None:
+    if value is not None and not _ENV_NAME.match(value):
+        raise ValueError(f"not a valid environment variable name: {value!r}")
+    return value
+
+
+class NumberFormat(_Strict):
+    decimal_separator: str = Field(".", min_length=1, max_length=1)
+    thousands_separator: str = Field(",", min_length=1, max_length=1)
+
+    @model_validator(mode="after")
+    def _distinct(self) -> "NumberFormat":
+        if self.decimal_separator == self.thousands_separator:
+            raise ValueError("decimal and thousands separators must differ")
+        return self
+
+
+class LanguageConfig(_Strict):
+    code: str = Field(min_length=2, max_length=8)
+    name: str
+    locale: str
+    timezone: str
+    number_format: NumberFormat = NumberFormat()
+    # 12 entries (Jan..Dec), each a list of accepted spellings/abbreviations.
+    month_names: list[list[str]] = Field(min_length=12, max_length=12)
+    # Regex with named groups day, month (+ optional year). ``{months}`` is
+    # replaced by an alternation of all month spellings.
+    textual_date_pattern: str | None = None
+    # Regex with named groups day, month, year (all numeric).
+    numeric_date_pattern: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _tz(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone {v!r}") from exc
+        return v
+
+    @field_validator("month_names")
+    @classmethod
+    def _months(cls, v: list[list[str]]) -> list[list[str]]:
+        if any(not variants for variants in v):
+            raise ValueError("every month needs at least one spelling")
+        return v
+
+    @field_validator("textual_date_pattern")
+    @classmethod
+    def _textual(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        if "{months}" not in v:
+            raise ValueError("textual_date_pattern must contain the {months} placeholder")
+        groups = re.compile(v.replace("{months}", "x")).groupindex
+        if not {"day", "month"} <= set(groups):
+            raise ValueError("textual_date_pattern needs named groups 'day' and 'month'")
+        return v
+
+    @field_validator("numeric_date_pattern")
+    @classmethod
+    def _numeric(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        groups = re.compile(v).groupindex
+        if not {"day", "month", "year"} <= set(groups):
+            raise ValueError("numeric_date_pattern needs named groups 'day', 'month', 'year'")
+        return v
+
+
+class IngestionConfig(_Strict):
+    rss_feeds: list[str] = Field(min_length=1)
+    max_stories_per_day: int = Field(1, ge=1, le=10)
+    fetch_full_article: bool = True
+    require_full_article: bool = True
+    min_article_chars: int = Field(800, ge=0)
+    max_article_chars: int = Field(20000, ge=1000)
+    request_timeout_s: float = Field(20.0, gt=0)
+
+    @field_validator("rss_feeds")
+    @classmethod
+    def _urls(cls, v: list[str]) -> list[str]:
+        for url in v:
+            if not url.startswith(("http://", "https://")):
+                raise ValueError(f"feed URL must be http(s): {url!r}")
+        return v
+
+
+class LevelConfig(_Strict):
+    id: str = Field(min_length=1)
+    badge_color: str = Field(pattern=r"^0x[0-9A-Fa-f]{6}$")
+    target_words_min: int = Field(ge=100)
+    target_words_max: int = Field(ge=100)
+    tts_provider_env: str
+    tts_voice: str
+    elevenlabs_voice_env: str
+    style_instructions: str = Field(min_length=10)
+    min_vocab_items: int = Field(5, ge=1)
+    min_redemittel: int = Field(0, ge=0)
+
+    @field_validator("tts_provider_env", "elevenlabs_voice_env")
+    @classmethod
+    def _env_names(cls, v: str | None) -> str | None:
+        return _check_env_name(v)
+
+    @model_validator(mode="after")
+    def _range(self) -> "LevelConfig":
+        if self.target_words_min > self.target_words_max:
+            raise ValueError(f"level {self.id}: target_words_min > target_words_max")
+        return self
+
+
+class SectionConfig(_Strict):
+    id: str = Field(pattern=_SLUG.pattern)
+    label: str = Field(min_length=1)
+
+
+class EpisodeConfig(_Strict):
+    # YouTube requires >= 3 chapters.
+    sections: list[SectionConfig] = Field(min_length=3)
+    shared_panels: int = Field(12, ge=1, le=50)
+    comprehension_questions: int = Field(3, ge=1, le=10)
+    image_style_prompt: str
+    # Silence inserted between sections in the final audio.
+    section_pause_s: float = Field(0.6, ge=0.0, le=5.0)
+
+    @field_validator("sections")
+    @classmethod
+    def _unique(cls, v: list[SectionConfig]) -> list[SectionConfig]:
+        ids = [s.id for s in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("section ids must be unique")
+        return v
+
+
+class FramingHeadings(_Strict):
+    chapters: str
+    vocabulary: str
+    sources: str
+    # Study-sheet headings (target language).
+    summary: str
+    transcript: str
+    questions: str
+    redemittel: str
+    level: str
+    index_title: str
+    impressum: str  # label before the legal-notice link, e.g. "Impressum:"
+
+
+class FramingConfig(_Strict):
+    purpose_label: str
+    badge_text: str
+    cta_label: str
+    cta_url_env: str
+    disclosure_footer: str = Field(min_length=20)
+    headings: FramingHeadings
+
+    @field_validator("cta_url_env")
+    @classmethod
+    def _env_names(cls, v: str | None) -> str | None:
+        return _check_env_name(v)
+
+
+class YouTubeConfig(_Strict):
+    default_language: str
+    default_privacy: Literal["private", "unlisted", "public"] = "private"
+    refresh_token_env: str
+    category_id: str = "27"  # Education
+    # Placeholders: {title}, {level}, {channel}. Truncated to 100 chars.
+    title_template: str = "{title} ({level})"
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("refresh_token_env")
+    @classmethod
+    def _env_names(cls, v: str | None) -> str | None:
+        return _check_env_name(v)
+
+
+class ComplianceConfig(_Strict):
+    jurisdictions: list[str] = Field(default_factory=list)
+    require_ai_disclosure: bool = True
+    require_impressum_url: bool = False
+    impressum_url_env: str | None = None
+    # "all": no upload at all without an Impressum URL (fail-closed).
+    # "non_private": private uploads are allowed without one (testing phase);
+    # unlisted/public still fail closed.
+    impressum_scope: Literal["all", "non_private"] = "all"
+    require_human_review_for_public: bool = True
+    min_source_attribution_count: int = Field(1, ge=0)
+    max_source_overlap_ratio: float = Field(0.08, ge=0.0, le=1.0)
+    max_verbatim_words: int = Field(12, ge=3)
+    quarantine_action: Literal["private", "skip"] = "private"
+    audit_retention_days: int = Field(365, ge=1)
+    quarantine_keywords: list[str] = Field(default_factory=list)
+
+    @field_validator("impressum_url_env")
+    @classmethod
+    def _env_names(cls, v: str | None) -> str | None:
+        return _check_env_name(v)
+
+    @model_validator(mode="after")
+    def _impressum(self) -> "ComplianceConfig":
+        if self.require_impressum_url and not self.impressum_url_env:
+            raise ValueError("require_impressum_url is true but impressum_url_env is not set")
+        return self
+
+
+class QAConfig(_Strict):
+    overlap_ngram_size: int = Field(5, ge=2, le=12)
+    # Bare integers 0..N (e.g. "3 Fragen") may appear without a FactSheet match.
+    # Set to -1 to require grounding for every number.
+    small_integer_allowlist_max: int = Field(5, ge=-1, le=20)
+
+
+class RenderConfig(_Strict):
+    # Font family for captions/overlays; must cover the language's script.
+    font_family: str = "Noto Sans"
+    caption_max_chars: int = Field(84, ge=20, le=200)
+    disclosure_seconds: float = Field(8.0, ge=0.0, le=60.0)
+
+
+class ProfileConfig(_Strict):
+    profile_id: str = Field(pattern=_SLUG.pattern)
+    enabled: bool = True
+    title: str
+    language: LanguageConfig
+    ingestion: IngestionConfig
+    levels: list[LevelConfig] = Field(min_length=1)
+    episode: EpisodeConfig
+    framing: FramingConfig
+    youtube: YouTubeConfig
+    compliance: ComplianceConfig
+    qa: QAConfig = QAConfig()
+    render: RenderConfig = RenderConfig()
+
+    @field_validator("levels")
+    @classmethod
+    def _unique_levels(cls, v: list[LevelConfig]) -> list[LevelConfig]:
+        ids = [lvl.id for lvl in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("level ids must be unique")
+        return v
+
+    @property
+    def level_ids(self) -> list[str]:
+        return [lvl.id for lvl in self.levels]
+
+    def level(self, level_id: str) -> LevelConfig:
+        for lvl in self.levels:
+            if lvl.id == level_id:
+                return lvl
+        raise ConfigError(
+            f"profile {self.profile_id!r} has no level {level_id!r} (available: {self.level_ids})"
+        )
+
+
+def profiles_dir() -> Path:
+    return Path(os.getenv(PROFILES_DIR_ENV) or Path.cwd() / "profiles")
+
+
+def load_profile(profile_id: str, directory: Path | None = None) -> ProfileConfig:
+    directory = directory or profiles_dir()
+    path = directory / f"{profile_id}.yaml"
+    if not path.is_file():
+        raise ConfigError(f"profile file not found: {path}")
+    profile = load_profile_file(path)
+    if profile.profile_id != profile_id:
+        raise ConfigError(f"{path} declares profile_id {profile.profile_id!r}, expected {profile_id!r}")
+    return profile
+
+
+def load_profile_file(path: Path) -> ProfileConfig:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} must contain a mapping")
+    try:
+        return ProfileConfig.model_validate(data)
+    except ValueError as exc:
+        raise ConfigError(f"invalid profile {path}:\n{exc}") from exc
+
+
+def list_profiles(directory: Path | None = None, *, enabled_only: bool = True) -> list[ProfileConfig]:
+    directory = directory or profiles_dir()
+    profiles = [load_profile_file(p) for p in sorted(directory.glob("*.yaml"))]
+    return [p for p in profiles if p.enabled or not enabled_only]

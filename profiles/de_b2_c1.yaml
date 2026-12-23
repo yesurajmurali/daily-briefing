@@ -1,0 +1,136 @@
+profile_id: de_b2_c1
+enabled: true
+title: "Deutsch lernen mit Nachrichten"
+language:
+  code: de
+  name: German
+  locale: de-DE
+  timezone: Europe/Berlin
+  number_format:
+    decimal_separator: ","
+    thousands_separator: "."
+  month_names:
+    - [Januar, Jan., Jänner]
+    - [Februar, Feb.]
+    - [März, Maerz, Mrz.]
+    - [April, Apr.]
+    - [Mai]
+    - [Juni, Jun.]
+    - [Juli, Jul.]
+    - [August, Aug.]
+    - [September, Sept., Sep.]
+    - [Oktober, Okt.]
+    - [November, Nov.]
+    - [Dezember, Dez.]
+  # "12. März 2025" / "3. Mai"
+  textual_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.\s*(?P<month>{months})(?:\s+(?P<year>\d{4}))?'
+  # "12.03.2025"
+  numeric_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})(?!\d)'
+
+ingestion:
+  rss_feeds:
+    - "https://www.tagesschau.de/xml/rss2/"
+  max_stories_per_day: 1
+  fetch_full_article: true
+  require_full_article: true
+  min_article_chars: 800
+  max_article_chars: 20000
+
+levels:
+  - id: B2
+    badge_color: "0x2563EB"
+    target_words_min: 1100
+    target_words_max: 1400
+    tts_provider_env: "TTS_PROVIDER_DE_B2"
+    tts_voice: "de-DE-ConradNeural"
+    elevenlabs_voice_env: "ELEVENLABS_VOICE_DE_B2"
+    min_vocab_items: 5
+    min_redemittel: 0
+    style_instructions: "Clear Nebensätze, explicit connectors (allerdings, infolgedessen, demgegenüber), 5 concrete vocab items with English glosses."
+  - id: C1
+    badge_color: "0x7C3AED"
+    target_words_min: 1200
+    target_words_max: 1500
+    tts_provider_env: "TTS_PROVIDER_DE_C1"
+    tts_voice: "de-DE-KatjaNeural"
+    elevenlabs_voice_env: "ELEVENLABS_VOICE_DE_C1"
+    min_vocab_items: 5
+    min_redemittel: 2
+    style_instructions: "Nominal style, Konjunktiv I attribution, participle clauses, 5 idioms/nuances, 2 Redemittel, Pro/Contra."
+
+episode:
+  sections:
+    - id: hook
+      label: "Überblick & Hook"
+    - id: main_story
+      label: "Hauptnachricht"
+    - id: vocab_and_grammar
+      label: "Wortschatz & Grammatik"
+    - id: context_and_debate
+      label: "Einordnung & Perspektiven"
+    - id: comprehension_check
+      label: "Hörverstehen-Check"
+  shared_panels: 12
+  comprehension_questions: 3
+  image_style_prompt: "Editorial European cartoon illustration for language learners, clean ink lines, muted slate and warm amber palette, 16:9."
+
+framing:
+  purpose_label: "language_learning_aid"
+  badge_text: "Deutsch lernen · Quellenbasiert · KI-gestützt"
+  cta_label: "Lernblatt (Transkript & Vokabeln)"
+  cta_url_env: "SHEET_URL_DE_B2_C1"
+  disclosure_footer: >
+    Lernmaterial für Sprachlernende – keine Nachrichtenredaktion, Rechts-,
+    Finanz- oder Medizinberatung. Skript, Vertonung und Illustrationen wurden
+    KI-gestützt auf Basis der verlinkten Quellen erstellt.
+  headings:
+    chapters: "Lernkapitel:"
+    vocabulary: "Lernwortschatz:"
+    sources: "Quellen:"
+    summary: "Kurz gesagt:"
+    transcript: "Transkript"
+    questions: "Hörverstehen – Fragen"
+    redemittel: "Redemittel"
+    level: "Niveau"
+    index_title: "Lernblätter – Deutsch lernen mit Nachrichten"
+    impressum: "Impressum:"
+
+youtube:
+  default_language: "de"
+  default_privacy: "private"
+  refresh_token_env: "YT_REFRESH_TOKEN_DE_B2_C1"
+  title_template: "{title} | Deutsch lernen ({level})"
+
+compliance:
+  jurisdictions: ["EU", "DE"]
+  require_ai_disclosure: true
+  require_impressum_url: true
+  impressum_url_env: "IMPRESSUM_URL_DE"
+  require_human_review_for_public: true
+  min_source_attribution_count: 1
+  max_source_overlap_ratio: 0.08
+  max_verbatim_words: 12
+  # "all" = no upload without IMPRESSUM URL; "non_private" = private test
+  # uploads allowed without one (unlisted/public still blocked).
+  impressum_scope: "all"
+  quarantine_action: "private"
+  audit_retention_days: 365
+  quarantine_keywords:
+    - "Angeklagte"
+    - "Mord"
+    - "Betrug"
+    - "Festnahme"
+    - "Verurteilung"
+    - "Wahlbetrug"
+    - "Impfstoff"
+    - "Heilmittel"
+    - "Insolvenzantrag"
+
+qa:
+  overlap_ngram_size: 5
+  small_integer_allowlist_max: 5
+
+render:
+  font_family: "Noto Sans"
+  caption_max_chars: 84
+  disclosure_seconds: 8

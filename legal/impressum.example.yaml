@@ -1,0 +1,30 @@
+# Copy to impressum.yaml (git-ignored) and fill in your real details.
+# In CI, store the whole file's contents in the GitHub secret IMPRESSUM_YAML.
+#
+# Requirements (§ 5 DDG): a full name and an address that can receive legal
+# mail (no PO box), an email address, and a second fast contact channel
+# (phone or a contact form). This file is not legal advice.
+
+operator:
+  name: "<Vorname Nachname>"
+  # Business name, only if you have one (e.g. a registered sole proprietorship).
+  business_name: null
+  street: "<Straße Hausnummer>"
+  postal_code: "<PLZ>"
+  city: "<Ort>"
+  country: "<Land>"
+
+contact:
+  email: "<kontakt@example.org>"
+  # At least one of phone / contact_form_url is required.
+  phone: null
+  contact_form_url: null
+
+# VAT ID (USt-IdNr.), only if you have one.
+vat_id: null
+
+# Person responsible for the content under § 18 Abs. 2 MStV. Leave null to
+# name the operator above.
+responsible_for_content: null
+#  name: "<Vorname Nachname>"
+#  address: "<Straße Hausnummer, PLZ Ort, Land>"

@@ -1,0 +1,138 @@
+# Template: French B1 & B2 learning edition (disabled until feeds, voices,
+# secrets and the French compliance review are in place).
+profile_id: fr_b1_b2
+enabled: false
+title: "Apprendre le français avec l'actualité"
+language:
+  code: fr
+  name: French
+  locale: fr-FR
+  timezone: Europe/Paris
+  number_format:
+    decimal_separator: ","
+    thousands_separator: " "
+  month_names:
+    - [janvier, janv.]
+    - [février, fevrier, févr.]
+    - [mars]
+    - [avril, avr.]
+    - [mai]
+    - [juin]
+    - [juillet, juil.]
+    - [août, aout]
+    - [septembre, sept.]
+    - [octobre, oct.]
+    - [novembre, nov.]
+    - [décembre, decembre, déc.]
+  # "12 mars 2025" / "1er mai"
+  textual_date_pattern: '(?<!\d)(?P<day>\d{1,2})(?:er)?\s+(?P<month>{months})(?:\s+(?P<year>\d{4}))?'
+  # "12/03/2025"
+  numeric_date_pattern: '(?<!\d)(?P<day>\d{1,2})/(?P<month>\d{1,2})/(?P<year>\d{4})(?!\d)'
+
+ingestion:
+  rss_feeds:
+    - "https://www.francetvinfo.fr/titres.rss"
+  max_stories_per_day: 1
+  fetch_full_article: true
+  require_full_article: true
+  min_article_chars: 800
+  max_article_chars: 20000
+
+levels:
+  - id: B1
+    badge_color: "0x059669"
+    target_words_min: 1000
+    target_words_max: 1300
+    tts_provider_env: "TTS_PROVIDER_FR_B1"
+    tts_voice: "fr-FR-HenriNeural"
+    elevenlabs_voice_env: "ELEVENLABS_VOICE_FR_B1"
+    min_vocab_items: 5
+    min_redemittel: 0
+    style_instructions: "Short sentences, passé composé vs. imparfait contrasts, 5 everyday topic terms with English glosses."
+  - id: B2
+    badge_color: "0x2563EB"
+    target_words_min: 1100
+    target_words_max: 1400
+    tts_provider_env: "TTS_PROVIDER_FR_B2"
+    tts_voice: "fr-FR-DeniseNeural"
+    elevenlabs_voice_env: "ELEVENLABS_VOICE_FR_B2"
+    min_vocab_items: 5
+    min_redemittel: 2
+    style_instructions: "Subjonctif after opinion verbs, logical connectors (cependant, en revanche, par conséquent), 5 nuanced terms, 2 expressions for debating."
+
+episode:
+  sections:
+    - id: hook
+      label: "Aperçu"
+    - id: main_story
+      label: "L'actualité"
+    - id: vocab_and_grammar
+      label: "Vocabulaire & grammaire"
+    - id: context_and_debate
+      label: "Contexte & débat"
+    - id: comprehension_check
+      label: "Compréhension orale"
+  shared_panels: 12
+  comprehension_questions: 3
+  image_style_prompt: "Editorial European cartoon illustration for language learners, clean ink lines, muted slate and warm amber palette, 16:9."
+
+framing:
+  purpose_label: "language_learning_aid"
+  badge_text: "Apprendre le français · Sources citées · Assisté par IA"
+  cta_label: "Fiche d'étude (transcription & vocabulaire)"
+  cta_url_env: "SHEET_URL_FR_B1_B2"
+  disclosure_footer: >
+    Matériel pédagogique pour apprenants – pas un média d'information ni un
+    conseil juridique, financier ou médical. Script, voix et illustrations
+    générés avec l'aide de l'IA à partir des sources citées.
+  headings:
+    chapters: "Chapitres :"
+    vocabulary: "Vocabulaire :"
+    sources: "Sources :"
+    summary: "En bref :"
+    transcript: "Transcription"
+    questions: "Questions de compréhension"
+    redemittel: "Expressions utiles"
+    level: "Niveau"
+    index_title: "Fiches d'étude – Apprendre le français avec l'actualité"
+    impressum: "Mentions légales :"
+
+youtube:
+  default_language: "fr"
+  default_privacy: "private"
+  refresh_token_env: "YT_REFRESH_TOKEN_FR_B1_B2"
+  title_template: "{title} | Apprendre le français ({level})"
+
+compliance:
+  jurisdictions: ["EU", "FR"]
+  require_ai_disclosure: true
+  require_impressum_url: true
+  impressum_url_env: "MENTIONS_LEGALES_URL_FR"
+  require_human_review_for_public: true
+  min_source_attribution_count: 1
+  max_source_overlap_ratio: 0.08
+  max_verbatim_words: 12
+  # "all" = no upload without IMPRESSUM URL; "non_private" = private test
+  # uploads allowed without one (unlisted/public still blocked).
+  impressum_scope: "all"
+  quarantine_action: "private"
+  audit_retention_days: 365
+  quarantine_keywords:
+    - "accusé"
+    - "meurtre"
+    - "escroquerie"
+    - "interpellation"
+    - "condamnation"
+    - "fraude électorale"
+    - "vaccin"
+    - "remède"
+    - "liquidation judiciaire"
+
+qa:
+  overlap_ngram_size: 5
+  small_integer_allowlist_max: 5
+
+render:
+  font_family: "Noto Sans"
+  caption_max_chars: 84
+  disclosure_seconds: 8

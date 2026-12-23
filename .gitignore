@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.env
+output/
+*.mp3
+*.mp4
+*.wav
+*.srt
+client_secret*.json
+token*.json
+impressum.yaml

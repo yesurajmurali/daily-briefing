@@ -1,0 +1,191 @@
+name: daily-learning-brief
+
+on:
+  schedule:
+    - cron: "30 5 * * *" # 05:30 UTC = 06:30 CET / 07:30 CEST
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (in-memory DB, no YouTube upload, no gh-pages push)"
+        type: boolean
+        default: true
+      human_approved:
+        description: "Human-approved: allow unlisted/public (after reviewing a private upload)"
+        type: boolean
+        default: false
+      privacy:
+        description: "Privacy override (default = profile's youtube.default_privacy)"
+        type: choice
+        options: [default, private, unlisted, public]
+        default: default
+      until:
+        description: "Stop after stage"
+        type: choice
+        options: [upload, render, tts, qa]
+        default: upload
+      profile:
+        description: "Single profile id (empty = all enabled profiles)"
+        type: string
+        default: ""
+
+concurrency:
+  group: daily-learning-brief
+  cancel-in-progress: false
+
+jobs:
+  profiles:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: list
+        env:
+          ONLY: ${{ inputs.profile }}
+        run: |
+          pip install --quiet "pydantic>=2.6" pyyaml tzdata
+          PYTHONPATH=src python - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          from dailybriefing.config import list_profiles
+          ids = [p.profile_id for p in list_profiles()]
+          only = os.environ.get("ONLY", "").strip()
+          if only:
+              ids = [only]
+          print("matrix=" + json.dumps(ids))
+          EOF
+
+  brief:
+    needs: profiles
+    if: needs.profiles.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # serialize gh-pages pushes
+      matrix:
+        profile: ${{ fromJSON(needs.profiles.outputs.matrix) }}
+    env:
+      PROFILE: ${{ matrix.profile }}
+      DRY_RUN: ${{ inputs.dry_run == true }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install project
+        run: pip install -e .
+
+      - name: Export secrets
+        # Profiles name their own env vars (refresh tokens, sheet URLs, Impressum
+        # URLs, ...), so expose every repository secret by name; values stay masked.
+        env:
+          ALL_SECRETS: ${{ toJSON(secrets) }}
+        run: |
+          python - <<'EOF'
+          import json, os, uuid
+          secrets = json.loads(os.environ["ALL_SECRETS"])
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              for name, value in secrets.items():
+                  if name == "github_token" or not name.replace("_", "").isalnum():
+                      continue
+                  delim = f"EOF_{uuid.uuid4().hex}"
+                  fh.write(f"{name}<<{delim}\n{value}\n{delim}\n")
+          EOF
+
+      - name: Run pipeline
+        id: run
+        env:
+          HUMAN_APPROVED: ${{ inputs.human_approved == true }}
+          PRIVACY: ${{ inputs.privacy || 'default' }}
+          UNTIL: ${{ inputs.until || 'upload' }}
+        run: |
+          args=(--profile "$PROFILE" --until "$UNTIL")
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          [ "$HUMAN_APPROVED" = "true" ] && args+=(--human-approved)
+          [ "$PRIVACY" != "default" ] && args+=(--privacy "$PRIVACY")
+          set +e
+          python -m dailybriefing.run "${args[@]}" 2>&1 | tee run.log
+          code=${PIPESTATUS[0]}
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" = "2" ]; then
+            echo "::warning title=QA failed::No episode published today for $PROFILE (fail-closed QA). See run.log."
+          elif [ "$code" != "0" ]; then
+            exit "$code"
+          fi
+
+      - name: Build Impressum
+        if: success() && env.IMPRESSUM_YAML != ''
+        run: python -m dailybriefing.legal build --profile "$PROFILE" --out output/pages/impressum.md
+
+      - name: Publish study sheets to gh-pages
+        if: success() && inputs.dry_run != true
+        run: |
+          shopt -s nullglob
+          sheets=(output/pages/"$PROFILE"/*.md)
+          if [ ${#sheets[@]} -eq 0 ] && [ ! -f output/pages/impressum.md ]; then
+            echo "nothing to publish"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --depth 1 origin gh-pages
+            git worktree add -B gh-pages site origin/gh-pages
+          else
+            git worktree add --orphan -b gh-pages site
+          fi
+          mkdir -p "site/$PROFILE/sheets"
+          [ ${#sheets[@]} -gt 0 ] && cp "${sheets[@]}" "site/$PROFILE/sheets/"
+          [ -f output/pages/impressum.md ] && cp output/pages/impressum.md site/impressum.md
+          python -m dailybriefing.pages index --profile "$PROFILE" --site-dir site
+          if [ ! -f site/index.md ]; then
+            printf -- '---\ntitle: DailyBriefing\n---\n\n' > site/index.md
+          fi
+          grep -q "($PROFILE/)" site/index.md || echo "- [$PROFILE]($PROFILE/)" >> site/index.md
+          cd site
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -q -m "study sheets: $PROFILE $(date -u +%F)"
+          for attempt in 1 2 3; do
+            git push origin gh-pages && exit 0
+            git pull --rebase origin gh-pages
+          done
+          exit 1
+
+      - name: Upload dry-run outputs for review
+        if: success() && inputs.dry_run == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-${{ matrix.profile }}
+          retention-days: 3
+          path: |
+            run.log
+            output/dry-run/
+            output/pages/
+            output/videos/
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-${{ matrix.profile }}
+          retention-days: 14
+          path: |
+            run.log
+            output/dry-run/
+            output/work/**/*.srt
+          if-no-files-found: ignore
