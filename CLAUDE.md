@@ -12,6 +12,7 @@
 ## Layout
 - `src/dailybriefing/config.py` profile models · `models.py` FactSheet/BriefingScript · `facts.py` locale-aware number/date extraction
 - `legal.py` Impressum builder: details from git-ignored `impressum.yaml` (CI: `IMPRESSUM_YAML` secret), wording from `legal/templates/impressum_<JURISDICTION>.md`
+- `net.py` IPv4-first name resolution (hosts with broken IPv6)
 - `ingest.py` RSS + full-article fact extraction · `scripts.py` LLM script generation · `qa.py` grounding/overlap/quarantine · `db.py`
 - `tts.py` per-section TTS + SRT + chapters · `images.py` shared panels · `render.py` Ken Burns base (once per story) + per-level overlays · `media.py` FFmpeg wrappers
 - `pages.py` study sheets + gh-pages index · `uploader.py` privacy/Impressum gates, description, YouTube upload · `run.py` CLI (resumable per day)

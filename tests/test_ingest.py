@@ -7,7 +7,7 @@ import pytest
 
 from dailybriefing.config import ProfileConfig
 from dailybriefing.db import MemoryDatabase, RunRecord
-from dailybriefing.facts import extractor_for
+from dailybriefing.facts import extractor_for, format_date
 from dailybriefing.ingest import IngestError, canonical_url, ingest, story_hash
 
 FEED_A = "https://feeds.example.org/a.xml"
@@ -167,3 +167,18 @@ def test_french_number_and_date_format(fr_profile):
     ex = extractor_for(fr_profile.language).extract("Le 3 mars 2025, 1 200 personnes ont payé 4,5 euros.")
     assert [d.iso for d in ex.dates] == ["2025-03-03"]
     assert sorted(n.value for n in ex.numbers) == [4.5, 1200.0]
+
+
+def test_formatted_dates_are_recognized_by_grounding(de_profile, fr_profile):
+    assert format_date(de_profile.language, "2026-12-23") == "23. Dezember 2026"
+    assert format_date(de_profile.language, "--03-01") == "1. März"
+    for profile in (de_profile, fr_profile):
+        for month in range(1, 13):
+            for iso in (f"2026-{month:02d}-23", f"--{month:02d}-23"):
+                found = extractor_for(profile.language).extract(f"x {format_date(profile.language, iso)} x")
+                assert [d.iso for d in found.dates] == [iso] and found.numbers == []
+
+
+def test_configured_source_name_overrides_feed_title(profile):
+    named = profile.model_copy(update={"ingestion": profile.ingestion.model_copy(update={"source_names": {FEED_A: "Example"}})})
+    assert ingest(named, client=make_client(_routes()))[0].source_name == "Example"

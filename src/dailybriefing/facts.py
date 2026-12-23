@@ -47,6 +47,15 @@ def parse_iso_date(value: str) -> tuple[int | None, int, int]:
     return int(year), int(month), int(day[:2])
 
 
+def format_date(language: LanguageConfig, value: str) -> str:
+    """Write an ISO fact date the way the target language does."""
+    year, month, day = parse_iso_date(value)
+    name = language.month_names[month - 1][0]
+    if year is None:
+        return language.date_format_no_year.format(day=day, month=name)
+    return language.date_format.format(day=day, month=name, year=year)
+
+
 class FactExtractor:
     def __init__(self, language: LanguageConfig):
         self._language = language

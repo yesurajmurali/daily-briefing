@@ -19,6 +19,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from .config import LevelConfig, ProfileConfig
+from .facts import format_date
 from .models import BriefingScript, FactSheet, ScriptSection, VocabItem, count_words
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,14 @@ class LLMUnavailableError(ScriptGenerationError):
         super().__init__(message)
         self.status_code = status_code
 
+
+class QuotaExhaustedError(LLMUnavailableError):
+    """A daily (or otherwise long) quota is used up; retrying today is pointless."""
+
+
+MAX_RETRY_WAIT_S = 60.0
+_LONG_QUOTA = re.compile(r"per ?day|insufficient_quota", re.IGNORECASE)
+_RETRY_DELAY = re.compile(r'"retryDelay":\s*"([\d.]+)s"')
 
 TRANSIENT_STATUSES = (429, 500, 502, 503, 504)
 
@@ -107,16 +116,33 @@ def _post_with_retry(
         except httpx.TransportError as exc:
             raise LLMUnavailableError(f"LLM connection failed: {exc!r}") from exc
         log.info("LLM response HTTP %s in %.1fs", response.status_code, time.monotonic() - started)
+        if _quota_exhausted(response):
+            raise QuotaExhaustedError(f"LLM quota exhausted: {_error_message(response)}", response.status_code)
         if response.status_code in TRANSIENT_STATUSES and attempt < retries:
-            delay = float(response.headers.get("retry-after", 0) or 2 ** (attempt + 2) + random.uniform(0, 1))
+            delay = min(_suggested_wait(response) or 2 ** (attempt + 2) + random.uniform(0, 1), MAX_RETRY_WAIT_S)
             log.warning("LLM HTTP %s, retrying in %.0fs (%d/%d)", response.status_code, delay, attempt + 1, retries)
-            sleep(min(delay, 60))
+            sleep(delay)
             continue
         if response.is_error:
             raise LLMUnavailableError(f"LLM HTTP {response.status_code}: {_error_message(response)}",
                                       response.status_code)
         return response.json()
     raise LLMUnavailableError("LLM retries exhausted")  # pragma: no cover
+
+
+def _suggested_wait(response: httpx.Response) -> float | None:
+    """Seconds the service asks us to wait: Retry-After header or Google's RetryInfo."""
+    try:
+        return float(response.headers["retry-after"])
+    except (KeyError, ValueError):
+        match = _RETRY_DELAY.search(response.text)
+        return float(match.group(1)) if match else None
+
+
+def _quota_exhausted(response: httpx.Response) -> bool:
+    if response.status_code != 429:
+        return False
+    return bool(_LONG_QUOTA.search(response.text)) or (_suggested_wait(response) or 0) > 5 * MAX_RETRY_WAIT_S
 
 
 def _interruptible(fn: Callable[[], httpx.Response]) -> httpx.Response:
@@ -150,7 +176,14 @@ def _error_message(response: httpx.Response) -> str:
 
 
 class GeminiProvider:
+    """Gemini with fallback models.
+
+    A model that failed is tried last on later calls, and a model whose daily
+    quota is used up is skipped for the rest of the process (all levels).
+    """
+
     name = "gemini"
+    exhausted: set[tuple[str, str]] = set()  # (api_key, model)
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
     def __init__(self, api_key: str, model: str, client: httpx.Client, *, fallback_models: list[str] | None = None,
@@ -164,7 +197,10 @@ class GeminiProvider:
             "contents": [{"role": "user", "parts": [{"text": user}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7},
         }
-        for i, model in enumerate(self._models):
+        candidates = [m for m in self._models if (self._api_key, m) not in self.exhausted]
+        if not candidates:
+            raise QuotaExhaustedError(f"quota exhausted for all Gemini models: {', '.join(self._models)}", 429)
+        for i, model in enumerate(candidates):
             try:
                 data = _post_with_retry(
                     self._client,
@@ -175,8 +211,14 @@ class GeminiProvider:
                 )
                 break
             except LLMUnavailableError as exc:
-                if (exc.status_code is None or exc.status_code in TRANSIENT_STATUSES) and i + 1 < len(self._models):
-                    log.warning("Gemini model %s unavailable (%s); falling back to %s", model, exc, self._models[i + 1])
+                if isinstance(exc, QuotaExhaustedError):
+                    self.exhausted.add((self._api_key, model))
+                transient = exc.status_code is None or exc.status_code in TRANSIENT_STATUSES
+                if transient:
+                    self._models.remove(model)
+                    self._models.append(model)
+                if transient and i + 1 < len(candidates):
+                    log.warning("Gemini model %s unavailable (%s); falling back to %s", model, exc, candidates[i + 1])
                     continue
                 raise
         try:
@@ -296,8 +338,41 @@ def get_provider(
 # --------------------------------------------------------------------------- #
 
 
+def section_word_targets(profile: ProfileConfig, level: LevelConfig) -> dict[str, int]:
+    """Split the middle of the level's word range across sections by weight."""
+    total = (level.target_words_min + level.target_words_max) / 2
+    weights = {s.id: s.weight for s in profile.episode.sections}
+    return {sid: round(total * w / sum(weights.values())) for sid, w in weights.items()}
+
+
+def _revision_prompt(targets: dict[str, int], previous: ScriptDraft, feedback: list[str]) -> str:
+    current = {s.id: count_words(s.text) for s in previous.sections}
+    lengths = "\n".join(f"- {sid}: now {current.get(sid, 0)} words, target about {n}" for sid, n in targets.items())
+    problems = "\n".join(f"- {f}" for f in feedback)
+    return f"""
+REVISE THIS DRAFT. Do not start over: keep what is good, fix the problems below, and return the complete
+JSON object again with every section written out in full.
+
+Problems to fix:
+{problems}
+
+Section lengths ({sum(current.values())} words now, {sum(targets.values())} wanted):
+{lengths}
+Where a section is too short, add whole sentences: explain terms and connections in simpler words, give more
+example sentences, and go deeper into facts that are in the source. Never add facts, numbers, dates, people
+or opinions that are not in the source.
+
+DRAFT:
+{previous.model_dump_json(indent=1)}
+"""
+
+
 def build_prompts(
-    profile: ProfileConfig, level: LevelConfig, factsheet: FactSheet, feedback: list[str] | None = None
+    profile: ProfileConfig,
+    level: LevelConfig,
+    factsheet: FactSheet,
+    feedback: list[str] | None = None,
+    previous: ScriptDraft | None = None,
 ) -> tuple[str, str]:
     lang = profile.language
     comp = profile.compliance
@@ -314,18 +389,26 @@ Level style for {level.id}: {level.style_instructions}
 
 Hard rules:
 1. Facts: use ONLY facts from the provided source. Every number and date you write must appear in the
-   FACTS list, written exactly as listed there (same digits and separators). Do not convert units,
+   FACTS or DATES list, written exactly as listed there (same digits, separators and date format). Do not convert units,
    round, or compute new numbers. Write numbers you don't need as words or leave them out.
 2. Paraphrase: never copy more than {comp.max_verbatim_words - 1} consecutive words from the source. Retell everything
    in your own words, calibrated to level {level.id}.
-3. Attribute claims to the source (e.g. "according to {factsheet.source_name or 'the source'}") in the target language.
+3. Attribute claims to the source (e.g. "according to {factsheet.source_name or 'the source'}") in the target language,
+   but vary the wording and name the publisher only a few times in the whole episode.
+   Report only viewpoints that the source contains. If it has no opposing view, discuss open questions and
+   say that the source does not mention one; never invent critics, supporters or their arguments.
 4. Total spoken words across all sections: {level.target_words_min}–{level.target_words_max} (about 10 minutes of audio).
 5. Plain spoken prose only: no markdown, no bullet characters, no URLs, no stage directions.
 6. Return ONLY a JSON object with this shape:
 {json.dumps(DRAFT_JSON_SHAPE, ensure_ascii=False, indent=2)}
 """
 
-    section_lines = "\n".join(f"  {i + 1}. id={s.id!r} — chapter title {s.label!r}" for i, s in enumerate(sections))
+    targets = section_word_targets(profile, level)
+    section_lines = "\n".join(
+        f"  {i + 1}. id={s.id!r} — chapter title {s.label!r} — about {targets[s.id]} words" for i, s in enumerate(sections)
+    )
+    published = format_date(lang, factsheet.published_at.date().isoformat()) if factsheet.published_at else "unknown"
+    dates = json.dumps([format_date(lang, d) for d in factsheet.dates], ensure_ascii=False)
     source_text = (factsheet.source_text or factsheet.summary)[:MAX_SOURCE_CHARS_IN_PROMPT]
     user = f"""Episode structure — return exactly these {n_sections} sections, in this order, using these ids:
 {section_lines}
@@ -346,17 +429,19 @@ SOURCE
 Title: {factsheet.title}
 Publisher: {factsheet.source_name}
 URL: {factsheet.url}
-Published: {factsheet.published_at.isoformat() if factsheet.published_at else "unknown"}
+Published: {published}
 
 FACTS (the only numbers allowed): {json.dumps(factsheet.numbers, ensure_ascii=False)}
-DATES (ISO; the only dates allowed): {json.dumps(factsheet.dates)}
+DATES (the only dates allowed): {dates}
 
 SOURCE TEXT (for understanding only — do not copy):
 \"\"\"
 {source_text}
 \"\"\"
 """
-    if feedback:
+    if previous:
+        user += _revision_prompt(targets, previous, feedback or [])
+    elif feedback:
         user += "\nYOUR PREVIOUS ATTEMPT WAS REJECTED. Fix these problems:\n" + "\n".join(f"- {f}" for f in feedback)
     return system, user
 
@@ -397,6 +482,23 @@ def structural_issues(profile: ProfileConfig, level: LevelConfig, draft: ScriptD
     return issues
 
 
+def _word_gap(level: LevelConfig, draft: ScriptDraft) -> int:
+    """How many words the draft is outside the level's range."""
+    words = sum(count_words(s.text) for s in draft.sections)
+    return max(level.target_words_min - words, words - level.target_words_max, 0)
+
+
+def _to_draft(script: BriefingScript) -> ScriptDraft:
+    return ScriptDraft(
+        title=script.title,
+        summary=script.summary,
+        sections=[DraftSection(id=s.id, text=s.text) for s in script.sections],
+        vocabulary=script.vocabulary,
+        redemittel=script.redemittel,
+        comprehension_questions=script.comprehension_questions,
+    )
+
+
 def _to_script(profile: ProfileConfig, level: LevelConfig, fs: FactSheet, draft: ScriptDraft, provider: str, attempts: int) -> BriefingScript:
     labels = {s.id: s.label for s in profile.episode.sections}
     return BriefingScript(
@@ -423,11 +525,13 @@ def generate_script(
     *,
     provider: LLMProvider | None = None,
     feedback: list[str] | None = None,
+    previous: BriefingScript | None = None,
     max_attempts: int | None = None,
 ) -> BriefingScript:
-    """Generate a script, retrying with feedback on invalid or off-spec output.
+    """Generate a script, revising the best draft so far while it is off-spec.
 
-    Returns the last parseable draft even if it still has structural issues;
+    ``previous`` + ``feedback`` revise an earlier script (e.g. after failed QA).
+    Returns the best parseable draft even if it still has structural issues;
     ``qa.run_qa`` makes the final, fail-closed decision.
     """
     level = profile.level(level_id)
@@ -436,25 +540,30 @@ def generate_script(
     provider = provider or get_provider(None, profile=profile, level=level, factsheet=factsheet)
     max_attempts = max_attempts or int(os.getenv("LLM_MAX_ATTEMPTS", "3"))
 
-    notes = list(feedback or [])
-    last: ScriptDraft | None = None
+    qa_notes = list(feedback or [])
+    notes = qa_notes
+    base = _to_draft(previous) if previous else None
+    best: tuple[tuple[int, int], ScriptDraft] | None = None
     attempt = 0
     for attempt in range(1, max_attempts + 1):
-        system, user = build_prompts(profile, level, factsheet, notes or None)
+        system, user = build_prompts(profile, level, factsheet, notes or None, base)
         try:
             draft = parse_draft(provider.generate_json(system, user))
         except LLMUnavailableError:
             raise  # service is down; re-prompting won't help
         except ScriptGenerationError as exc:
             log.warning("attempt %d/%d: %s", attempt, max_attempts, exc)
-            notes = [f"Your output was not valid JSON for the required shape: {exc}"]
+            invalid = f"Your output was not valid JSON for the required shape: {exc}"
+            notes = [invalid, *(n for n in notes if not n.startswith("Your output was not valid JSON"))]
             continue
-        last = draft
         issues = structural_issues(profile, level, draft)
+        score = (len(issues), _word_gap(level, draft))
+        if best is None or score < best[0]:
+            best, base = (score, draft), draft
+            notes = issues + qa_notes
         if not issues:
             break
         log.warning("attempt %d/%d structural issues: %s", attempt, max_attempts, issues)
-        notes = issues
-    if last is None:
+    if best is None:
         raise ScriptGenerationError(f"no valid script after {max_attempts} attempts")
-    return _to_script(profile, level, factsheet, last, provider.name, attempt)
+    return _to_script(profile, level, factsheet, best[1], provider.name, attempt)

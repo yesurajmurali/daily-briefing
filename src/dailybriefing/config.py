@@ -9,11 +9,12 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from string import Formatter
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 _ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SLUG = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -59,6 +60,19 @@ class LanguageConfig(_Strict):
     textual_date_pattern: str | None = None
     # Regex with named groups day, month, year (all numeric).
     numeric_date_pattern: str | None = None
+    # How dates are written out for the LLM. Placeholders: {day}, {month}
+    # (first spelling in month_names), {year}.
+    date_format: str
+    date_format_no_year: str
+
+    @field_validator("date_format", "date_format_no_year")
+    @classmethod
+    def _date_formats(cls, v: str, info: ValidationInfo) -> str:
+        needed = {"day", "month"} | ({"year"} if info.field_name == "date_format" else set())
+        found = {name for _, name, _, _ in Formatter().parse(v) if name is not None}
+        if found != needed:
+            raise ValueError(f"needs exactly the placeholders {sorted(needed)}")
+        return v
 
     @field_validator("timezone")
     @classmethod
@@ -101,6 +115,8 @@ class LanguageConfig(_Strict):
 
 class IngestionConfig(_Strict):
     rss_feeds: list[str] = Field(min_length=1)
+    # Optional short publisher name per feed URL (default: the feed's own title).
+    source_names: dict[str, str] = Field(default_factory=dict)
     max_stories_per_day: int = Field(1, ge=1, le=10)
     fetch_full_article: bool = True
     require_full_article: bool = True
@@ -115,6 +131,13 @@ class IngestionConfig(_Strict):
             if not url.startswith(("http://", "https://")):
                 raise ValueError(f"feed URL must be http(s): {url!r}")
         return v
+
+    @model_validator(mode="after")
+    def _source_names(self) -> "IngestionConfig":
+        unknown = set(self.source_names) - set(self.rss_feeds)
+        if unknown:
+            raise ValueError(f"source_names has URLs that are not in rss_feeds: {sorted(unknown)}")
+        return self
 
 
 class LevelConfig(_Strict):
@@ -144,6 +167,8 @@ class LevelConfig(_Strict):
 class SectionConfig(_Strict):
     id: str = Field(pattern=_SLUG.pattern)
     label: str = Field(min_length=1)
+    # Relative share of the episode's words.
+    weight: float = Field(1.0, gt=0)
 
 
 class EpisodeConfig(_Strict):

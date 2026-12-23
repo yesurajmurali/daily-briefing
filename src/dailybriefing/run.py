@@ -26,6 +26,7 @@ from .images import ImageError, generate_panels
 from .ingest import IngestError, ingest
 from .media import MediaError
 from .models import BriefingScript, FactSheet
+from .net import prefer_ipv4
 from .pages import sheet_url, write_sheet
 from .qa import QAReport, RiskAssessment, feedback_from_report, run_qa
 from .render import RenderError, render_base, render_episode
@@ -168,7 +169,8 @@ class Pipeline:
         script = report = None
         feedback: list[str] | None = None
         for _ in range(self.args.qa_retries + 1):
-            script = generate_script(self.profile, level_id, fs, provider=provider, feedback=feedback)
+            script = generate_script(self.profile, level_id, fs, provider=provider, feedback=feedback,
+                                     previous=script)
             report = run_qa(self.profile, fs, script)
             self.audit(fs, level_id, "qa_report", "pass" if report.passed else "fail", report.model_dump(mode="json"))
             if report.passed:
@@ -333,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:  # pragma: no cover
         pass
 
+    prefer_ipv4()
     try:
         profile = load_profile(args.profile)
         for lvl in args.levels or []:

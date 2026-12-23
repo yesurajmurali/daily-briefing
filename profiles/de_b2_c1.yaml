@@ -26,10 +26,15 @@ language:
   textual_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.\s*(?P<month>{months})(?:\s+(?P<year>\d{4}))?'
   # "12.03.2025"
   numeric_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})(?!\d)'
+  # How dates are given to the LLM; {month} = first spelling above
+  date_format: "{day}. {month} {year}"
+  date_format_no_year: "{day}. {month}"
 
 ingestion:
   rss_feeds:
     - "https://www.tagesschau.de/xml/rss2/"
+  source_names: # short names used for attribution
+    "https://www.tagesschau.de/xml/rss2/": "tagesschau"
   max_stories_per_day: 1
   fetch_full_article: true
   require_full_article: true
@@ -59,17 +64,22 @@ levels:
     style_instructions: "Nominal style, Konjunktiv I attribution, participle clauses, 5 idioms/nuances, 2 Redemittel, Pro/Contra."
 
 episode:
-  sections:
+  sections: # weight = relative share of the words
     - id: hook
       label: "Überblick & Hook"
+      weight: 0.75
     - id: main_story
       label: "Hauptnachricht"
+      weight: 3.75
     - id: vocab_and_grammar
       label: "Wortschatz & Grammatik"
+      weight: 2.0
     - id: context_and_debate
       label: "Einordnung & Perspektiven"
+      weight: 2.5
     - id: comprehension_check
       label: "Hörverstehen-Check"
+      weight: 1.0
   shared_panels: 12
   comprehension_questions: 3
   image_style_prompt: "Editorial European cartoon illustration for language learners, clean ink lines, muted slate and warm amber palette, 16:9."

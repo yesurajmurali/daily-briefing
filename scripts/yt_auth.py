@@ -21,6 +21,8 @@ import argparse
 import os
 import sys
 
+sys.path.insert(0, "src")
+
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
 
@@ -31,6 +33,10 @@ def main() -> int:
     args = parser.parse_args()
 
     from google_auth_oauthlib.flow import InstalledAppFlow
+
+    from dailybriefing.net import prefer_ipv4
+
+    prefer_ipv4()
 
     if args.client_secrets:
         flow = InstalledAppFlow.from_client_secrets_file(args.client_secrets, SCOPES)
@@ -53,7 +59,6 @@ def main() -> int:
         return 1
 
     try:
-        sys.path.insert(0, "src")
         from dailybriefing.config import load_profile
 
         env_name = load_profile(args.profile).youtube.refresh_token_env

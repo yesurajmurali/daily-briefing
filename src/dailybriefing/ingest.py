@@ -71,11 +71,11 @@ def _published(entry) -> datetime | None:
     return None
 
 
-def parse_feed(content: bytes, feed_url: str) -> list[FeedItem]:
+def parse_feed(content: bytes, feed_url: str, source_name: str | None = None) -> list[FeedItem]:
     parsed = feedparser.parse(content)
     if parsed.bozo and not parsed.entries:
         raise IngestError(f"could not parse feed {feed_url}: {parsed.get('bozo_exception')}")
-    source_name = _strip_html(parsed.feed.get("title", "")) or urlsplit(feed_url).netloc
+    source_name = source_name or _strip_html(parsed.feed.get("title", "")) or urlsplit(feed_url).netloc
     items = []
     for entry in parsed.entries:
         url = entry.get("link")
@@ -94,10 +94,10 @@ def parse_feed(content: bytes, feed_url: str) -> list[FeedItem]:
     return items
 
 
-def fetch_feed(client: httpx.Client, feed_url: str) -> list[FeedItem]:
+def fetch_feed(client: httpx.Client, feed_url: str, source_name: str | None = None) -> list[FeedItem]:
     response = client.get(feed_url)
     response.raise_for_status()
-    return parse_feed(response.content, feed_url)
+    return parse_feed(response.content, feed_url, source_name)
 
 
 def extract_article_text(html: str, url: str) -> str | None:
@@ -201,7 +201,7 @@ def ingest(
         failures = 0
         for feed_url in cfg.rss_feeds:
             try:
-                items.extend(fetch_feed(client, feed_url))
+                items.extend(fetch_feed(client, feed_url, cfg.source_names.get(feed_url)))
             except (httpx.HTTPError, IngestError) as exc:
                 failures += 1
                 log.warning("feed %s failed: %s", feed_url, exc)

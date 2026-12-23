@@ -12,11 +12,18 @@ from dailybriefing.scripts import (
     LLMUnavailableError,
     MockProvider,
     OpenAICompatibleProvider,
+    QuotaExhaustedError,
     ScriptGenerationError,
     build_prompts,
     generate_script,
     get_provider,
+    section_word_targets,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_quota_state(monkeypatch):
+    monkeypatch.setattr(GeminiProvider, "exhausted", set())
 
 
 class ScriptedProvider:
@@ -55,7 +62,7 @@ def test_prompt_is_built_from_profile(de_profile):
     assert f"{level.target_words_min}–{level.target_words_max}" in system
     for section in de_profile.episode.sections:
         assert section.id in user and section.label in user
-    assert '"3,5"' in user and "2025-03-12" in user
+    assert '"3,5"' in user and "12. März 2025" in user and "2025-03-12" not in user
     assert "fix X" in user
 
 
@@ -186,3 +193,98 @@ def test_missing_api_key_is_clear_error(de_profile, monkeypatch):
     fs = make_factsheet(de_profile)
     with pytest.raises(ScriptGenerationError, match="GEMINI_API_KEY"):
         get_provider("gemini", profile=de_profile, level=de_profile.level("B2"), factsheet=fs)
+
+
+def _with_words(data, per_section):
+    return dict(data, sections=[{"id": s["id"], "text": " ".join(["wort"] * per_section)} for s in data["sections"]])
+
+
+def test_section_targets_follow_weights_and_fit_range(de_profile, fr_profile):
+    for profile in (de_profile, fr_profile):
+        for level in profile.levels:
+            targets = section_word_targets(profile, level)
+            assert level.target_words_min <= sum(targets.values()) <= level.target_words_max
+            assert max(targets, key=targets.get) == "main_story"
+
+
+def test_short_draft_is_expanded_not_restarted(de_profile):
+    fs = make_factsheet(de_profile)
+    good = json.loads(_valid_json(de_profile, "B2", fs))
+    provider = ScriptedProvider([json.dumps(_with_words(good, 150)), json.dumps(good)])
+    script = generate_script(de_profile, "B2", fs, provider=provider)
+    assert script.attempts == 2
+    first, second = provider.prompts[0][1], provider.prompts[1][1]
+    assert "REVISE THIS DRAFT" not in first
+    assert "REVISE THIS DRAFT" in second and "wort wort wort" in second
+    assert "now 150 words" in second and "750 words now" in second
+
+
+def test_best_draft_is_kept_when_later_ones_are_worse(de_profile):
+    fs = make_factsheet(de_profile)
+    good = json.loads(_valid_json(de_profile, "B2", fs))
+    provider = ScriptedProvider([json.dumps(_with_words(good, n)) for n in (150, 210, 160)])
+    script = generate_script(de_profile, "B2", fs, provider=provider, max_attempts=3)
+    assert script.word_count == 1050
+    assert "1050 words now" in provider.prompts[2][1]
+
+
+def test_qa_feedback_revises_previous_script(de_profile):
+    fs = make_factsheet(de_profile)
+    raw = _valid_json(de_profile, "B2", fs)
+    first = generate_script(de_profile, "B2", fs, provider=ScriptedProvider([raw]))
+    provider = ScriptedProvider(["not json", raw])
+    generate_script(de_profile, "B2", fs, provider=provider, feedback=["Remove 99"], previous=first)
+    for _, user in provider.prompts:
+        assert "REVISE THIS DRAFT" in user and "Remove 99" in user
+
+
+DAILY_QUOTA = {"error": {"message": "You exceeded your current quota. Generate content requests per day limit "
+                                    "exceeded on Free Tier. Please retry in 15h31m12.1s."}}
+OK = {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+
+
+def _counting_client(responses):
+    seen = []
+
+    def handler(request):
+        model = str(request.url).rsplit("/", 1)[-1].split(":")[0]
+        seen.append(model)
+        return responses[model]()
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), seen
+
+
+def test_daily_quota_is_not_retried_and_skipped_afterwards():
+    client, seen = _counting_client({"primary": lambda: httpx.Response(429, json=DAILY_QUOTA),
+                                     "backup": lambda: httpx.Response(200, json=OK)})
+    sleeps = []
+    for _ in range(2):  # a new provider per level shares the quota state
+        provider = GeminiProvider("k", "primary", client, fallback_models=["backup"], sleep=sleeps.append)
+        provider.generate_json("s", "u")
+    assert seen == ["primary", "backup", "backup"] and sleeps == []
+
+
+def test_all_models_out_of_quota_raises_without_requests():
+    client, seen = _counting_client({"m": lambda: httpx.Response(429, json=DAILY_QUOTA)})
+    provider = GeminiProvider("k", "m", client, sleep=lambda s: None)
+    for _ in range(2):
+        with pytest.raises(QuotaExhaustedError):
+            provider.generate_json("s", "u")
+    assert seen == ["m"]
+
+
+def test_overloaded_model_is_tried_last_on_the_next_call():
+    client, seen = _counting_client({"primary": lambda: httpx.Response(503), "backup": lambda: httpx.Response(200, json=OK)})
+    provider = GeminiProvider("k", "primary", client, fallback_models=["backup"], sleep=lambda s: None)
+    provider.generate_json("s", "u")
+    provider.generate_json("s", "u")
+    assert seen == ["primary"] * 4 + ["backup"] * 2
+
+
+def test_per_minute_limit_waits_as_google_asks():
+    limited = {"error": {"message": "slow down", "details": [{"retryDelay": "7s"}]}}
+    responses = [httpx.Response(429, json=limited), httpx.Response(200, json=OK)]
+    sleeps = []
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: responses.pop(0)))
+    GeminiProvider("k", "m", client, sleep=sleeps.append).generate_json("s", "u")
+    assert sleeps == [7.0]
