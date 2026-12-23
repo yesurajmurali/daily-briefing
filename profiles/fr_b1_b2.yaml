@@ -26,6 +26,8 @@ language:
     - [décembre, decembre, déc.]
   # "12 mars 2025" / "1er mai"
   textual_date_pattern: '(?<!\d)(?P<day>\d{1,2})(?:er)?\s+(?P<month>{months})(?:\s+(?P<year>\d{4}))?'
+  # "11 et 25 avril", "du 3 au 5 mai": the days before the last
+  elliptical_date_pattern: '(?<!\d)(?P<day>\d{1,2})(?:er)?\s*(?:,|/|–|-|et|au|ou)\s*(?=(?:le\s+)?(?:\d{1,2}\s*(?:,|/|–|-|et|au|ou)\s*)*\d{1,2}\s+(?P<month>{months})(?:\s+(?P<year>\d{4}))?)'
   # "12/03/2025"
   numeric_date_pattern: '(?<!\d)(?P<day>\d{1,2})/(?P<month>\d{1,2})/(?P<year>\d{4})(?!\d)'
   # How dates are given to the LLM; {month} = first spelling above

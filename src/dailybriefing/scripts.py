@@ -84,6 +84,25 @@ DRAFT_JSON_SHAPE = {
 }
 
 
+
+
+def strict_object(**properties: dict) -> dict:
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+_STR = {"type": "string"}
+_STR_LIST = {"type": "array", "items": _STR}
+# The same shape as a strict JSON Schema, for APIs with structured outputs.
+DRAFT_JSON_SCHEMA = strict_object(
+    title=_STR,
+    summary=_STR,
+    sections={"type": "array", "items": strict_object(id=_STR, text=_STR)},
+    vocabulary={"type": "array", "items": strict_object(term=_STR, gloss=_STR, example=_STR)},
+    redemittel=_STR_LIST,
+    comprehension_questions=_STR_LIST,
+)
+
+
 # --------------------------------------------------------------------------- #
 # Providers
 # --------------------------------------------------------------------------- #
@@ -92,7 +111,9 @@ DRAFT_JSON_SHAPE = {
 class LLMProvider(Protocol):
     name: str
 
-    def generate_json(self, system: str, user: str) -> str: ...
+    def generate_json(
+        self, system: str, user: str, *, schema: dict | None = None, temperature: float = 0.7
+    ) -> str: ...
 
 
 def _post_with_retry(
@@ -123,6 +144,8 @@ def _post_with_retry(
             log.warning("LLM HTTP %s, retrying in %.0fs (%d/%d)", response.status_code, delay, attempt + 1, retries)
             sleep(delay)
             continue
+        if response.status_code == 400 and "json_validate_failed" in response.text:
+            raise ScriptGenerationError("the model did not produce valid JSON")  # content problem: re-prompt
         if response.is_error:
             raise LLMUnavailableError(f"LLM HTTP {response.status_code}: {_error_message(response)}",
                                       response.status_code)
@@ -191,11 +214,11 @@ class GeminiProvider:
         self._api_key, self._model, self._client, self._sleep = api_key, model, client, sleep
         self._models = [model] + [m for m in (fallback_models or []) if m and m != model]
 
-    def generate_json(self, system: str, user: str) -> str:
+    def generate_json(self, system: str, user: str, *, schema: dict | None = None, temperature: float = 0.7) -> str:
         payload = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7},
+            "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
         }
         candidates = [m for m in self._models if (self._api_key, m) not in self.exhausted]
         if not candidates:
@@ -230,30 +253,49 @@ class GeminiProvider:
 
 
 class OpenAICompatibleProvider:
-    """OpenAI Chat Completions API; also used for Groq's compatible endpoint."""
+    """OpenAI Chat Completions API; also used for Groq's compatible endpoint.
 
-    def __init__(self, name: str, base_url: str, api_key: str, model: str, client: httpx.Client, *, sleep=time.sleep):
+    Asks for structured output and falls back to plain JSON mode for models
+    that don't support it. ``reasoning_effort`` is sent only when set, because
+    non-reasoning models reject it.
+    """
+
+    def __init__(self, name: str, base_url: str, api_key: str, model: str, client: httpx.Client, *,
+                 reasoning_effort: str | None = None, sleep=time.sleep):
         self.name = name
+        self._reasoning_effort = reasoning_effort
+        self._structured = True
         self._url = f"{base_url.rstrip('/')}/chat/completions"
         self._api_key, self._model, self._client, self._sleep = api_key, model, client, sleep
 
-    def generate_json(self, system: str, user: str) -> str:
-        data = _post_with_retry(
-            self._client,
-            self._url,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            payload={
-                "model": self._model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.7,
-            },
-            sleep=self._sleep,
-        )
+    def generate_json(self, system: str, user: str, *, schema: dict | None = None, temperature: float = 0.7) -> str:
+        try:
+            data = self._request(system, user, schema or DRAFT_JSON_SCHEMA, temperature)
+        except LLMUnavailableError as exc:
+            if not (self._structured and exc.status_code == 400 and "json_schema" in str(exc)):
+                raise
+            log.warning("%s does not support structured output; using JSON mode", self._model)
+            self._structured = False
+            data = self._request(system, user, schema or DRAFT_JSON_SCHEMA, temperature)
         try:
             return data["choices"][0]["message"]["content"]
         except (KeyError, IndexError) as exc:
             raise ScriptGenerationError("LLM returned no content") from exc
+
+    def _request(self, system: str, user: str, schema: dict, temperature: float) -> dict:
+        payload = {
+            "model": self._model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "response_format": (
+                {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}}
+                if self._structured else {"type": "json_object"}
+            ),
+            "temperature": temperature,
+        }
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
+        return _post_with_retry(self._client, self._url, headers={"Authorization": f"Bearer {self._api_key}"},
+                                payload=payload, sleep=self._sleep)
 
 
 class MockProvider:
@@ -268,7 +310,9 @@ class MockProvider:
     def __init__(self, profile: ProfileConfig, level: LevelConfig, factsheet: FactSheet):
         self._profile, self._level, self._fs = profile, level, factsheet
 
-    def generate_json(self, system: str, user: str) -> str:
+    def generate_json(self, system: str, user: str, *, schema: dict | None = None, temperature: float = 0.7) -> str:
+        if schema and "claims" in schema["properties"]:  # fact check: nothing to report
+            return json.dumps({"claims": []})
         sections = self._profile.episode.sections
         target = (self._level.target_words_min + self._level.target_words_max) // 2
         per_section = max(target // len(sections), 10)
@@ -323,7 +367,8 @@ def get_provider(
     if name == "groq":
         return OpenAICompatibleProvider(
             "groq", "https://api.groq.com/openai/v1", key("GROQ_API_KEY"),
-            os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"), client,
+            os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), client,
+            reasoning_effort=os.getenv("GROQ_REASONING_EFFORT") or None,
         )
     if name == "openai":
         return OpenAICompatibleProvider(
@@ -358,8 +403,8 @@ Problems to fix:
 
 Section lengths ({sum(current.values())} words now, {sum(targets.values())} wanted):
 {lengths}
-Where a section is too short, add whole sentences: explain terms and connections in simpler words, give more
-example sentences, and go deeper into facts that are in the source. Never add facts, numbers, dates, people
+Where a section is too short, add whole sentences: explain terms and expressions in simpler words, give more
+example sentences, recap, and use facts from the source that are still missing. Never add facts, numbers, dates, people
 or opinions that are not in the source.
 
 DRAFT:
@@ -396,8 +441,13 @@ Hard rules:
 3. Attribute claims to the source (e.g. "according to {factsheet.source_name or 'the source'}") in the target language,
    but vary the wording and name the publisher only a few times in the whole episode.
    Report only viewpoints that the source contains. If it has no opposing view, discuss open questions and
-   say that the source does not mention one; never invent critics, supporters or their arguments.
+   say that the source does not mention one; never invent critics, experts, supporters or their arguments.
+   Never speculate about motives, reactions or consequences. With every date, number and name, state exactly
+   the event the source connects it with.
 4. Total spoken words across all sections: {level.target_words_min}–{level.target_words_max} (about 10 minutes of audio).
+   Reach this length by teaching language, not by adding claims about the news: restate a difficult point in
+   simpler words, explain expressions where they occur, give example sentences, contrast formal and everyday
+   phrasing, and recap.
 5. Plain spoken prose only: no markdown, no bullet characters, no URLs, no stage directions.
 6. Return ONLY a JSON object with this shape:
 {json.dumps(DRAFT_JSON_SHAPE, ensure_ascii=False, indent=2)}
@@ -417,7 +467,8 @@ Section guidance:
 - First section: frame the topic and announce 3 target words learners should listen for.
 - The section focused on the news: the main, source-grounded narration (the longest section).
 - The vocabulary/grammar section: present at least {level.min_vocab_items} key items with examples, plus a register or grammar note.
-- The context/perspectives section: background, nuance and contrasting viewpoints that are supported by the source.
+- The context/perspectives section: background and viewpoints that are in the source, who holds them, and how
+  the source words them; then help learners to talk about the topic (useful phrases, questions to think about).
 - Last section: ask {profile.episode.comprehension_questions} listening-comprehension questions and give a short recap prompt.
 
 Also return:
@@ -453,8 +504,12 @@ SOURCE TEXT (for understanding only — do not copy):
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
 
+def strip_fence(raw: str) -> str:
+    return _FENCE.sub("", raw.strip())
+
+
 def parse_draft(raw: str) -> ScriptDraft:
-    text = _FENCE.sub("", raw.strip())
+    text = strip_fence(raw)
     try:
         return ScriptDraft.model_validate_json(text)
     except ValidationError as exc:

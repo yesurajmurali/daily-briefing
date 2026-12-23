@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from .config import ConfigError, ProfileConfig, load_profile
 from .db import RETRYABLE_STATUSES, Database, RunRecord, get_database
+from .factcheck import apply_claims, check_facts
 from .images import ImageError, generate_panels
 from .ingest import IngestError, ingest
 from .media import MediaError
@@ -75,7 +76,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--privacy", choices=["private", "unlisted", "public"], help="override youtube.default_privacy")
     p.add_argument("--until", choices=STAGES, default="upload", help="stop after this stage (default: upload)")
     p.add_argument("--llm", help="override LLM_PROVIDER")
-    p.add_argument("--qa-retries", type=int, default=1, help="regenerations after a failed QA (default 1)")
+    p.add_argument("--qa-retries", type=int, default=2, help="revisions after a failed QA (default 2)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args(argv)
 
@@ -172,6 +173,8 @@ class Pipeline:
             script = generate_script(self.profile, level_id, fs, provider=provider, feedback=feedback,
                                      previous=script)
             report = run_qa(self.profile, fs, script)
+            if report.passed and self.profile.qa.fact_check:
+                report = apply_claims(report, check_facts(self.profile, fs, script, provider))
             self.audit(fs, level_id, "qa_report", "pass" if report.passed else "fail", report.model_dump(mode="json"))
             if report.passed:
                 break

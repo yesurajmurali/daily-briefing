@@ -8,11 +8,13 @@ from conftest import make_factsheet
 
 from dailybriefing.qa import run_qa
 from dailybriefing.scripts import (
+    DRAFT_JSON_SCHEMA,
     GeminiProvider,
     LLMUnavailableError,
     MockProvider,
     OpenAICompatibleProvider,
     QuotaExhaustedError,
+    ScriptDraft,
     ScriptGenerationError,
     build_prompts,
     generate_script,
@@ -288,3 +290,51 @@ def test_per_minute_limit_waits_as_google_asks():
     client = httpx.Client(transport=httpx.MockTransport(lambda r: responses.pop(0)))
     GeminiProvider("k", "m", client, sleep=sleeps.append).generate_json("s", "u")
     assert sleeps == [7.0]
+
+
+def test_strict_schema_matches_draft_model():
+    assert set(DRAFT_JSON_SCHEMA["properties"]) == set(ScriptDraft.model_fields)
+
+
+def _chat(handler, **kwargs):
+    return OpenAICompatibleProvider("groq", "https://x.test/v1", "k", "m",
+                                    httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+
+CHAT_OK = {"choices": [{"message": {"content": "{}"}}]}
+
+
+def test_structured_output_falls_back_to_json_mode():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if bodies[-1]["response_format"]["type"] == "json_schema":
+            return httpx.Response(400, json={"error": {"message": "This model does not support response format `json_schema`"}})
+        return httpx.Response(200, json=CHAT_OK)
+
+    provider = _chat(handler)
+    provider.generate_json("s", "u")
+    provider.generate_json("s", "u")
+    assert [b["response_format"]["type"] for b in bodies] == ["json_schema", "json_object", "json_object"]
+    assert "reasoning_effort" not in bodies[0]
+
+
+def test_reasoning_effort_is_sent_when_set():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=CHAT_OK)
+
+    _chat(handler, reasoning_effort="low").generate_json("s", "u")
+    assert bodies[0]["reasoning_effort"] == "low"
+
+
+def test_rejected_json_is_reprompted_not_an_outage(de_profile):
+    fs = make_factsheet(de_profile)
+    raw = _valid_json(de_profile, "B2", fs)
+    responses = [httpx.Response(400, json={"error": {"message": "Failed to validate JSON", "code": "json_validate_failed"}}),
+                 httpx.Response(200, json={"choices": [{"message": {"content": raw}}]})]
+    script = generate_script(de_profile, "B2", fs, provider=_chat(lambda r: responses.pop(0)))
+    assert script.attempts == 2

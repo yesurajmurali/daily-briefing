@@ -24,6 +24,8 @@ language:
     - [Dezember, Dez.]
   # "12. März 2025" / "3. Mai"
   textual_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.\s*(?P<month>{months})(?:\s+(?P<year>\d{4}))?'
+  # "11. und 25. April", "3. bis 5. Mai", "1., 2. und 3. Juni": the days before the last
+  elliptical_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.\s*(?:,|/|–|-|und|bis|oder|sowie)\s*(?=(?:den\s+|zum\s+)?(?:\d{1,2}\.\s*(?:,|/|–|-|und|bis|oder|sowie)\s*)*\d{1,2}\.\s*(?P<month>{months})(?:\s+(?P<year>\d{4}))?)'
   # "12.03.2025"
   numeric_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})(?!\d)'
   # How dates are given to the LLM; {month} = first spelling above
@@ -38,7 +40,8 @@ ingestion:
   max_stories_per_day: 1
   fetch_full_article: true
   require_full_article: true
-  min_article_chars: 800
+  # ~600 words: shorter articles make the LLM pad a 10-minute episode with invention
+  min_article_chars: 4000
   max_article_chars: 20000
 
 levels:

@@ -68,11 +68,12 @@ class FactExtractor:
         alternation = "|".join(
             re.escape(v) for v in sorted({v for vs in language.month_names for v in vs}, key=len, reverse=True)
         )
-        self._textual = (
-            re.compile(language.textual_date_pattern.replace("{months}", f"(?:{alternation})"), re.IGNORECASE)
-            if language.textual_date_pattern
-            else None
-        )
+
+        def with_months(pattern: str | None) -> re.Pattern[str] | None:
+            return re.compile(pattern.replace("{months}", f"(?:{alternation})"), re.IGNORECASE) if pattern else None
+
+        self._textual = with_months(language.textual_date_pattern)
+        self._elliptical = with_months(language.elliptical_date_pattern)
         self._numeric = re.compile(language.numeric_date_pattern) if language.numeric_date_pattern else None
 
         dec = re.escape(language.number_format.decimal_separator)
@@ -94,7 +95,7 @@ class FactExtractor:
     def _dates(self, text: str) -> tuple[list[DateMention], list[tuple[int, int]]]:
         mentions: list[DateMention] = []
         spans: list[tuple[int, int]] = []
-        for pattern in (self._numeric, self._textual):
+        for pattern in (self._numeric, self._textual, self._elliptical):
             if pattern is None:
                 continue
             for m in pattern.finditer(text):

@@ -58,6 +58,9 @@ class LanguageConfig(_Strict):
     # Regex with named groups day, month (+ optional year). ``{months}`` is
     # replaced by an alternation of all month spellings.
     textual_date_pattern: str | None = None
+    # Same, for a day whose month follows only after a later day ("11. und 25.
+    # April"): match the first day and put the rest in a lookahead.
+    elliptical_date_pattern: str | None = None
     # Regex with named groups day, month, year (all numeric).
     numeric_date_pattern: str | None = None
     # How dates are written out for the LLM. Placeholders: {day}, {month}
@@ -90,16 +93,16 @@ class LanguageConfig(_Strict):
             raise ValueError("every month needs at least one spelling")
         return v
 
-    @field_validator("textual_date_pattern")
+    @field_validator("textual_date_pattern", "elliptical_date_pattern")
     @classmethod
-    def _textual(cls, v: str | None) -> str | None:
+    def _textual(cls, v: str | None, info: ValidationInfo) -> str | None:
         if v is None:
             return v
         if "{months}" not in v:
-            raise ValueError("textual_date_pattern must contain the {months} placeholder")
+            raise ValueError(f"{info.field_name} must contain the {{months}} placeholder")
         groups = re.compile(v.replace("{months}", "x")).groupindex
         if not {"day", "month"} <= set(groups):
-            raise ValueError("textual_date_pattern needs named groups 'day' and 'month'")
+            raise ValueError(f"{info.field_name} needs named groups 'day' and 'month'")
         return v
 
     @field_validator("numeric_date_pattern")
@@ -266,6 +269,8 @@ class QAConfig(_Strict):
     # Bare integers 0..N (e.g. "3 Fragen") may appear without a FactSheet match.
     # Set to -1 to require grounding for every number.
     small_integer_allowlist_max: int = Field(5, ge=-1, le=20)
+    # Second LLM pass comparing the script with the article (>= 1 extra request).
+    fact_check: bool = True
 
 
 class RenderConfig(_Strict):

@@ -182,3 +182,25 @@ def test_formatted_dates_are_recognized_by_grounding(de_profile, fr_profile):
 def test_configured_source_name_overrides_feed_title(profile):
     named = profile.model_copy(update={"ingestion": profile.ingestion.model_copy(update={"source_names": {FEED_A: "Example"}})})
     assert ingest(named, client=make_client(_routes()))[0].source_name == "Example"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("am 11. und 25. April wird gewählt", ["--04-11", "--04-25"]),
+    ("vom 3. bis 5. Mai 2026", ["2026-05-03", "2026-05-05"]),
+    ("vom 3. bis zum 5. Mai", ["--05-03", "--05-05"]),
+    ("am 1., 2. und 3. Juni", ["--06-01", "--06-02", "--06-03"]),
+])
+def test_german_days_sharing_a_month(de_profile, text, expected):
+    found = extractor_for(de_profile.language).extract(text)
+    assert sorted(d.iso for d in found.dates) == expected and found.numbers == []
+
+
+def test_french_days_sharing_a_month(fr_profile):
+    found = extractor_for(fr_profile.language).extract("les 11 et 25 avril, puis du 1er au 3 mai 2026")
+    assert sorted(d.iso for d in found.dates) == ["--04-11", "--04-25", "2026-05-01", "2026-05-03"]
+    assert found.numbers == []
+
+
+def test_numbers_near_dates_stay_numbers(de_profile):
+    found = extractor_for(de_profile.language).extract("Es kamen 11 und am 25. April 30 Gäste.")
+    assert [d.iso for d in found.dates] == ["--04-25"] and [n.raw for n in found.numbers] == ["11", "30"]
