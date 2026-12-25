@@ -82,14 +82,16 @@ def render_sheet(
         lines += ["", f"▶ {video_url}"]
     lines += ["", f"## {_heading(h.summary)}", "", *script.summary.strip().splitlines()]
 
-    lines += ["", f"## {_heading(h.vocabulary)}", "", "| | | |", "|---|---|---|"]
+    if script.vocabulary:
+        lines += ["", f"## {_heading(h.vocabulary)}", "", "| | | |", "|---|---|---|"]
     lines += [f"| **{_cell(v.term)}** | {_cell(v.gloss)} | {_cell(v.example)} |" for v in script.vocabulary]
 
     if script.redemittel:
         lines += ["", f"## {_heading(h.redemittel)}", ""]
         lines += [f"- {' '.join(r.split())}" for r in script.redemittel]
 
-    lines += ["", f"## {_heading(h.questions)}", ""]
+    if script.comprehension_questions:
+        lines += ["", f"## {_heading(h.questions)}", ""]
     lines += [f"{i}. {' '.join(q.split())}" for i, q in enumerate(script.comprehension_questions, start=1)]
 
     if chapters:

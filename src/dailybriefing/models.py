@@ -20,8 +20,16 @@ class SourceRef(BaseModel):
     publisher: str | None = None
 
 
+class Story(BaseModel):
+    """One story of a news overview."""
+
+    headline: str
+    category: str
+    sources: list[SourceRef]
+
+
 class FactSheet(BaseModel):
-    """Facts extracted from one news story.
+    """Facts extracted from one news story, or from all stories of a news overview.
 
     ``source_text`` (the article body) is kept in memory only, for script
     generation and overlap QA. It is excluded from serialization so it is
@@ -41,10 +49,13 @@ class FactSheet(BaseModel):
     numbers: list[str] = Field(default_factory=list)  # raw mentions, e.g. "1.200", "3,5"
     number_values: list[float] = Field(default_factory=list)
     dates: list[str] = Field(default_factory=list)  # "YYYY-MM-DD" or "--MM-DD"
+    stories: list[Story] = Field(default_factory=list)  # news overview only
     source_text: str = Field(default="", exclude=True, repr=False)
 
     @property
     def sources(self) -> list[SourceRef]:
+        if self.stories:
+            return [s for story in self.stories for s in story.sources]
         return [SourceRef(title=self.title, url=self.url, publisher=self.source_name or None)]
 
 

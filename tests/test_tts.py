@@ -154,3 +154,19 @@ def test_synthesize_script_offsets_and_chapters(de_profile, tmp_path):
     starts = [line.split(" --> ")[0] for line in srt.splitlines() if " --> " in line]
     assert len(starts) >= 5
     assert result.provider == "mock"
+
+
+def test_captions_never_overlap():
+    from dailybriefing.tts import Cue, without_overlaps
+
+    cues = without_overlaps([Cue(0, 2.05, "a"), Cue(2.0, 3.0, "b"), Cue(3.5, 4.0, "c")])
+    assert cues == [Cue(0, 2.0, "a"), Cue(2.0, 3.0, "b"), Cue(3.5, 4.0, "c")]
+
+
+def test_speaking_speed_comes_from_the_level(de_profile, monkeypatch):
+    monkeypatch.setenv("TTS_PROVIDER", "edge")
+    level = de_profile.level("B2")
+    monkeypatch.delenv(level.tts_provider_env, raising=False)
+    monkeypatch.setenv("EDGE_TTS_RATE", "+5%")
+    assert get_tts_provider(level)._rate == "+5%"
+    assert get_tts_provider(level.model_copy(update={"speech_rate": "-15%"}))._rate == "-15%"

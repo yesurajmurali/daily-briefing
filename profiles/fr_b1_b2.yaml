@@ -68,7 +68,7 @@ levels:
     style_instructions: "Subjonctif after opinion verbs, logical connectors (cependant, en revanche, par conséquent), 5 nuanced terms, 2 expressions for debating."
 
 episode:
-  sections: # weight = relative share of the words
+  sections: # weight = relative share of the words; visual = scenes (default) | vocabulary | questions
     - id: hook
       label: "Aperçu"
       weight: 0.75
@@ -78,13 +78,15 @@ episode:
     - id: vocab_and_grammar
       label: "Vocabulaire & grammaire"
       weight: 2.0
+      visual: vocabulary
     - id: context_and_debate
       label: "Contexte & débat"
       weight: 2.5
     - id: comprehension_check
       label: "Compréhension orale"
       weight: 1.0
-  shared_panels: 12
+      visual: questions
+  shared_panels: 18
   comprehension_questions: 3
   image_style_prompt: "Editorial European cartoon illustration for language learners, clean ink lines, muted slate and warm amber palette, 16:9."
 
@@ -107,6 +109,7 @@ framing:
     redemittel: "Expressions utiles"
     level: "Niveau"
     index_title: "Fiches d'étude – Apprendre le français avec l'actualité"
+    news: "Actualités"
     impressum: "Mentions légales :"
 
 youtube:

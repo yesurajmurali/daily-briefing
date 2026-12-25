@@ -1,0 +1,212 @@
+profile_id: de_b2_c1
+enabled: true
+title: "Deutsch lernen mit Nachrichten"
+language:
+  code: de
+  name: German
+  locale: de-DE
+  timezone: Europe/Berlin
+  number_format:
+    decimal_separator: ","
+    thousands_separator: "."
+  month_names:
+    - [Januar, Jan., Jänner]
+    - [Februar, Feb.]
+    - [März, Maerz, Mrz.]
+    - [April, Apr.]
+    - [Mai]
+    - [Juni, Jun.]
+    - [Juli, Jul.]
+    - [August, Aug.]
+    - [September, Sept., Sep.]
+    - [Oktober, Okt.]
+    - [November, Nov.]
+    - [Dezember, Dez.]
+  # "12. März 2025" / "3. Mai"
+  textual_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.\s*(?P<month>{months})(?:\s+(?P<year>\d{4}))?'
+  # "11. und 25. April", "3. bis 5. Mai", "1., 2. und 3. Juni": the days before the last
+  elliptical_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.\s*(?:,|/|–|-|und|bis|oder|sowie)\s*(?=(?:den\s+|zum\s+)?(?:\d{1,2}\.\s*(?:,|/|–|-|und|bis|oder|sowie)\s*)*\d{1,2}\.\s*(?P<month>{months})(?:\s+(?P<year>\d{4}))?)'
+  # "12.03.2025"
+  numeric_date_pattern: '(?<!\d)(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})(?!\d)'
+  # How dates are given to the LLM; {month} = first spelling above
+  date_format: "{day}. {month} {year}"
+  date_format_no_year: "{day}. {month}"
+  spelling_note: "Standard spelling of Germany with ß (Verstoß, äußerst, groß, schließlich, Maßnahme); never the Swiss spelling with ss in these words."
+  # Swiss "ss" -> "ß" for stems where only ß is correct; names like Weiss or Gross stay
+  spelling_fixes:
+    - pattern: '(?i)(st[oö]|schlie|genie|flie|hie|mä|stra|sü|grü|fü|preu)ss(?=[a-zäöü])'
+      replace: '\1ß'
+    - pattern: '(?i)(gr[oö])ss(?=[a-zäöü])(?!mann?\b)'
+      replace: '\1ß'
+    - pattern: '(?i)(äu)ss(?=er)'
+      replace: '\1ß'
+    - pattern: '(?i)\b(au)ss(?=er|en(?!d))'
+      replace: '\1ß'
+    - pattern: '(?i)(drau)ss(?=en)'
+      replace: '\1ß'
+    - pattern: '(?i)(drei)ss(?=ig)'
+      replace: '\1ß'
+    - pattern: '(?i)(ma)ss(?=nahm|geb|stab)'
+      replace: '\1ß'
+    - pattern: '\b(gro|hei|wei|sü|hie|gemä|blo)ss\b|(?<=[a-zäöü])(sto|mä)ss\b'
+      replace: '\1\2ß'
+    - pattern: '\b(hei|Hei|wei)ss(?=[a-zäöü])(?!ag)'
+      replace: '\1ß'
+
+ingestion:
+  rss_feeds:
+    - "https://www.tagesschau.de/xml/rss2/"
+    - "https://rss.dw.com/xml/rss-de-all"
+    - "https://www.deutschlandfunk.de/nachrichten-100.rss"
+    - "https://www.zdfheute.de/rss/zdf/nachrichten"
+  source_names: # short names used for attribution
+    "https://www.tagesschau.de/xml/rss2/": "tagesschau"
+    "https://rss.dw.com/xml/rss-de-all": "Deutsche Welle"
+    "https://www.deutschlandfunk.de/nachrichten-100.rss": "Deutschlandfunk"
+    "https://www.zdfheute.de/rss/zdf/nachrichten": "ZDFheute"
+  max_stories_per_day: 1
+  fetch_full_article: true
+  require_full_article: true
+  # ~600 words: shorter articles make the LLM pad a 10-minute episode with invention
+  min_article_chars: 4000
+  max_article_chars: 20000
+
+levels:
+  - id: B2
+    badge_color: "0x2563EB"
+    target_words_min: 380 # overview with 3 to 5 stories
+    target_words_max: 850
+    tts_provider_env: "TTS_PROVIDER_DE_B2"
+    tts_voice: "de-DE-ConradNeural"
+    elevenlabs_voice_env: "ELEVENLABS_VOICE_DE_B2"
+    min_vocab_items: 5
+    min_redemittel: 0
+    style_instructions: "Clear main and subordinate clauses, varied but natural connectors, common news vocabulary."
+  - id: C1
+    badge_color: "0x7C3AED"
+    target_words_min: 400
+    target_words_max: 950
+    tts_provider_env: "TTS_PROVIDER_DE_C1"
+    tts_voice: "de-DE-KatjaNeural"
+    elevenlabs_voice_env: "ELEVENLABS_VOICE_DE_C1"
+    min_vocab_items: 5
+    min_redemittel: 2
+    style_instructions: "Nominal style, participle clauses, precise connectors, more demanding vocabulary."
+
+episode:
+  # Daily overview: several short stories. Remove "digest" (and per_story) for one long story per episode.
+  digest:
+    title: "Nachrichten vom {date}"
+    spoken: # fixed sentences around the news
+      intro: "Herzlich willkommen! Hier sind die Nachrichten vom {date}, kurz und zum Deutschlernen. Das sind unsere Themen."
+      vocabulary_intro: "Jetzt lernen wir wichtige Wörter aus den Nachrichten."
+      word: "{explanation} Zum Beispiel: {example}"
+      phrases_intro: "Mit diesen Redemitteln können Sie über Nachrichten sprechen."
+      questions_intro: "Zum Schluss prüfen wir Ihr Hörverstehen."
+      outro: "Denken Sie kurz nach. Wenn Sie unsicher sind, hören Sie die Meldung noch einmal. Vielen Dank fürs Zuhören und bis zum nächsten Mal!"
+    stories: 5
+    story_words: 70
+    intro_headlines: 10
+    min_stories: 3
+    max_per_category: 2 # e.g. at most two stories about politics
+    max_serious: 2 # at most two stories about war, disasters or deaths
+    max_age_hours: 30
+    repeat_after_days: 3
+    avoid: # every chosen story is screened against these rules
+      - "opinions, comments, interviews, analyses, outlooks, reviews of the year"
+      - "items whose news is only that somebody demands, criticises, warns, accuses, threatens, praises or reacts"
+      - "plans and announcements: somebody wants, intends or is expected to do something that has not been decided or done yet"
+      - "events whose facts are disputed between the parties involved, or claimed by one side only; reports about what warring parties claim or accuse each other of"
+      - "topics that easily hurt or divide people: religion, church and faith (also ceremonies and speeches of clergy), ethnic or national identity, migration, abortion, gender, conspiracy theories"
+      - "crime, court cases, violence against individuals, celebrity gossip and scandals"
+      - "disasters and accidents whose main news is the number of dead or missing people"
+      - "advertising, product tips, quizzes, videos and live blogs"
+    prefer:
+      - "science, space, technology and medicine"
+      - "economy and prices in everyday life, transport, energy"
+      - "nature, climate and weather"
+      - "culture, sport, records and rescues that ended well"
+      - "international agreements, new laws and official decisions"
+  sections: # weight = relative share of the words; visual = scenes (default) | headlines | story | vocabulary | questions
+    - id: hook
+      label: "Überblick"
+      weight: 0.5
+      visual: headlines
+    - id: news # one chapter per story, titled with its headline
+      label: "Nachrichten"
+      weight: 4.0
+      visual: story
+      per_story: true
+    - id: vocab_and_grammar
+      label: "Wortschatz & Grammatik"
+      weight: 2.0
+      visual: vocabulary
+    - id: comprehension_check
+      label: "Hörverstehen-Check"
+      weight: 0.9
+      visual: questions
+  shared_panels: 15
+  comprehension_questions: 3
+  image_style_prompt: "Editorial European cartoon illustration for language learners, clean ink lines, muted slate and warm amber palette, 16:9."
+
+framing:
+  purpose_label: "language_learning_aid"
+  badge_text: "Deutsch lernen · Quellenbasiert · KI-gestützt"
+  cta_label: "Lernblatt (Transkript & Vokabeln)"
+  cta_url_env: "SHEET_URL_DE_B2_C1"
+  disclosure_footer: >
+    Lernmaterial für Sprachlernende – keine Nachrichtenredaktion, Rechts-,
+    Finanz- oder Medizinberatung. Skript, Vertonung und Illustrationen wurden
+    KI-gestützt auf Basis der verlinkten Quellen erstellt.
+  headings:
+    chapters: "Lernkapitel:"
+    vocabulary: "Lernwortschatz:"
+    sources: "Quellen:"
+    summary: "Kurz gesagt:"
+    transcript: "Transkript"
+    questions: "Hörverstehen – Fragen"
+    redemittel: "Redemittel"
+    level: "Niveau"
+    index_title: "Lernblätter – Deutsch lernen mit Nachrichten"
+    news: "Nachrichten"
+    impressum: "Impressum:"
+
+youtube:
+  default_language: "de"
+  default_privacy: "private"
+  refresh_token_env: "YT_REFRESH_TOKEN_DE_B2_C1"
+  title_template: "{title} | Deutsch lernen ({level})"
+
+compliance:
+  jurisdictions: ["EU", "DE"]
+  require_ai_disclosure: true
+  require_impressum_url: true
+  impressum_url_env: "IMPRESSUM_URL_DE"
+  require_human_review_for_public: true
+  min_source_attribution_count: 1
+  max_source_overlap_ratio: 0.08
+  max_verbatim_words: 12
+  # "all" = no upload without IMPRESSUM URL; "non_private" = private test
+  # uploads allowed without one (unlisted/public still blocked).
+  impressum_scope: "non_private"
+  quarantine_action: "private"
+  audit_retention_days: 365
+  quarantine_keywords:
+    - "Angeklagte"
+    - "Mord"
+    - "Betrug"
+    - "Festnahme"
+    - "Verurteilung"
+    - "Wahlbetrug"
+    - "Impfstoff"
+    - "Heilmittel"
+    - "Insolvenzantrag"
+
+qa:
+  overlap_ngram_size: 5
+  small_integer_allowlist_max: 5
+
+render:
+  font_family: "Noto Sans"
+  caption_max_chars: 84
+  disclosure_seconds: 8

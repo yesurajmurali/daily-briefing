@@ -31,12 +31,43 @@ language:
   # How dates are given to the LLM; {month} = first spelling above
   date_format: "{day}. {month} {year}"
   date_format_no_year: "{day}. {month}"
+  spelling_note: "Standard spelling of Germany with ß (Verstoß, äußerst, groß, schließlich, Maßnahme); never the Swiss spelling with ss in these words."
+  # Swiss "ss" -> "ß" for stems where only ß is correct; names like Weiss or Gross stay
+  spelling_fixes:
+    - pattern: '(?i)(st[oö]|schlie|genie|flie|hie|mä|stra|sü|grü|fü|preu)ss(?=[a-zäöü])'
+      replace: '\1ß'
+    - pattern: '(?i)(gr[oö])ss(?=[a-zäöü])(?!mann?\b)'
+      replace: '\1ß'
+    - pattern: '(?i)(äu)ss(?=er)'
+      replace: '\1ß'
+    - pattern: '(?i)\b(au)ss(?=er|en(?!d))'
+      replace: '\1ß'
+    - pattern: '(?i)(drau)ss(?=en)'
+      replace: '\1ß'
+    - pattern: '(?i)(drei)ss(?=ig)'
+      replace: '\1ß'
+    - pattern: '(?i)(ma)ss(?=nahm|geb|stab)'
+      replace: '\1ß'
+    - pattern: '\b(gro|hei|wei|sü|hie|gemä|blo)ss\b|(?<=[a-zäöü])(sto|mä)ss\b'
+      replace: '\1\2ß'
+    - pattern: '\b(hei|Hei|wei)ss(?=[a-zäöü])(?!ag)'
+      replace: '\1ß'
 
 ingestion:
   rss_feeds:
     - "https://www.tagesschau.de/xml/rss2/"
+    - "https://www.tagesschau.de/wissen/index~rss2.xml"
+    - "https://www.tagesschau.de/wirtschaft/index~rss2.xml"
+    - "https://rss.dw.com/xml/rss-de-all"
+    - "https://www.deutschlandfunk.de/nachrichten-100.rss"
+    - "https://www.zdfheute.de/rss/zdf/nachrichten"
   source_names: # short names used for attribution
     "https://www.tagesschau.de/xml/rss2/": "tagesschau"
+    "https://www.tagesschau.de/wissen/index~rss2.xml": "tagesschau"
+    "https://www.tagesschau.de/wirtschaft/index~rss2.xml": "tagesschau"
+    "https://rss.dw.com/xml/rss-de-all": "Deutsche Welle"
+    "https://www.deutschlandfunk.de/nachrichten-100.rss": "Deutschlandfunk"
+    "https://www.zdfheute.de/rss/zdf/nachrichten": "ZDFheute"
   max_stories_per_day: 1
   fetch_full_article: true
   require_full_article: true
@@ -47,44 +78,74 @@ ingestion:
 levels:
   - id: B2
     badge_color: "0x2563EB"
-    target_words_min: 1100
-    target_words_max: 1400
+    target_words_min: 200 # overview with 5 to 10 stories
+    target_words_max: 850
     tts_provider_env: "TTS_PROVIDER_DE_B2"
     tts_voice: "de-DE-ConradNeural"
+    speech_rate: "-15%" # slower than normal, easier to follow
     elevenlabs_voice_env: "ELEVENLABS_VOICE_DE_B2"
-    min_vocab_items: 5
+    min_vocab_items: 0
     min_redemittel: 0
-    style_instructions: "Clear Nebensätze, explicit connectors (allerdings, infolgedessen, demgegenüber), 5 concrete vocab items with English glosses."
+    style_instructions: "Clear main and subordinate clauses, varied but natural connectors, common news vocabulary."
   - id: C1
     badge_color: "0x7C3AED"
-    target_words_min: 1200
-    target_words_max: 1500
+    target_words_min: 200
+    target_words_max: 950
     tts_provider_env: "TTS_PROVIDER_DE_C1"
     tts_voice: "de-DE-KatjaNeural"
+    speech_rate: "-8%"
     elevenlabs_voice_env: "ELEVENLABS_VOICE_DE_C1"
-    min_vocab_items: 5
-    min_redemittel: 2
-    style_instructions: "Nominal style, Konjunktiv I attribution, participle clauses, 5 idioms/nuances, 2 Redemittel, Pro/Contra."
+    min_vocab_items: 0
+    min_redemittel: 0
+    style_instructions: "Nominal style, participle clauses, precise connectors, more demanding vocabulary."
 
 episode:
-  sections: # weight = relative share of the words
+  # Daily overview: several short stories. Remove "digest" (and per_story) for one long story per episode.
+  digest:
+    title: "Nachrichten vom {date}"
+    spoken: # fixed sentences around the news
+      intro: "Herzlich willkommen! Hier sind die Nachrichten vom {date}, kurz und verständlich. Das sind unsere Themen heute."
+      transition: "Und nun die Meldungen im Einzelnen."
+      outro: "Das waren die Nachrichten vom {date}. Alle Quellen finden Sie in der Beschreibung unter diesem Video. Vielen Dank fürs Zuhören und bis zum nächsten Mal!"
+    stories: 10
+    min_stories: 5
+    story_words: 50
+    max_per_category: 3 # e.g. at most three stories about politics
+    max_serious: 3 # at most three stories about war, disasters or deaths
+    max_age_hours: 30
+    repeat_after_days: 3
+    avoid: # every chosen story is screened against these rules
+      - "opinions, comments, interviews, analyses, outlooks, reviews of the year"
+      - "items whose news is only that somebody demands, criticises, warns, accuses, threatens, praises or reacts"
+      - "plans and announcements: somebody wants, intends or is expected to do something that has not been decided or done yet"
+      - "events whose facts are disputed between the parties involved, or claimed by one side only; reports about what warring parties claim or accuse each other of"
+      - "topics that easily hurt or divide people: religion, church and faith (also ceremonies and speeches of clergy), ethnic or national identity, national holidays and anniversaries of states or their founders, migration, abortion, gender, conspiracy theories"
+      - "crime, court cases, violence against individuals, celebrity gossip and scandals"
+      - "disasters and accidents whose main news is the number of dead or missing people"
+      - "advertising, product tips, quizzes, videos and live blogs"
+    prefer:
+      - "science, space, technology and medicine"
+      - "economy and prices in everyday life, transport, energy"
+      - "nature, climate and weather"
+      - "culture, sport, records and rescues that ended well"
+      - "international agreements, new laws and official decisions"
+  sections: # weight = relative share of the words; visual = scenes (default) | headlines | story | vocabulary | questions | closing
     - id: hook
-      label: "Überblick & Hook"
-      weight: 0.75
-    - id: main_story
-      label: "Hauptnachricht"
-      weight: 3.75
-    - id: vocab_and_grammar
-      label: "Wortschatz & Grammatik"
-      weight: 2.0
-    - id: context_and_debate
-      label: "Einordnung & Perspektiven"
-      weight: 2.5
-    - id: comprehension_check
-      label: "Hörverstehen-Check"
-      weight: 1.0
-  shared_panels: 12
-  comprehension_questions: 3
+      label: "Überblick"
+      weight: 0.5
+      visual: headlines
+    - id: news # one chapter per story, titled with its headline
+      label: "Nachrichten"
+      weight: 4.0
+      visual: story
+      per_story: true
+    - id: closing
+      label: "Zum Schluss"
+      weight: 0.4
+      visual: closing
+  shared_panels: 20
+  section_pause_s: 1.2 # silence between two stories
+  comprehension_questions: 0
   image_style_prompt: "Editorial European cartoon illustration for language learners, clean ink lines, muted slate and warm amber palette, 16:9."
 
 framing:
@@ -106,6 +167,7 @@ framing:
     redemittel: "Redemittel"
     level: "Niveau"
     index_title: "Lernblätter – Deutsch lernen mit Nachrichten"
+    news: "Nachrichten"
     impressum: "Impressum:"
 
 youtube:
@@ -125,7 +187,7 @@ compliance:
   max_verbatim_words: 12
   # "all" = no upload without IMPRESSUM URL; "non_private" = private test
   # uploads allowed without one (unlisted/public still blocked).
-  impressum_scope: "all"
+  impressum_scope: "non_private"
   quarantine_action: "private"
   audit_retention_days: 365
   quarantine_keywords:
@@ -146,4 +208,5 @@ qa:
 render:
   font_family: "Noto Sans"
   caption_max_chars: 84
+  translation: "English" # second, smaller subtitle line; remove for none
   disclosure_seconds: 8

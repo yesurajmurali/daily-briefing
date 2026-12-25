@@ -18,6 +18,7 @@ dependencies = [
     "pyyaml>=6.0",
     "tzdata>=2024.1",
     "python-dotenv>=1.0",
+    "pillow>=10.1",
     "google-api-python-client>=2.100",
     "google-auth-oauthlib>=1.2",
 ]

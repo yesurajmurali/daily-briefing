@@ -60,6 +60,8 @@ class TTSResult(BaseModel):
     chapters: list[ChapterMark]
     provider: str
     voice: str
+    cues: list[Cue] = []
+    sentences: list[Cue] = []  # unsplit, for the translation
 
 
 # --------------------------------------------------------------------------- #
@@ -120,6 +122,13 @@ def split_long_cue(cue: Cue, max_chars: int) -> list[Cue]:
         out.append(Cue(t, t + dur, _wrap_two_lines(chunk, max_chars)))
         t += dur
     return out
+
+
+def without_overlaps(cues: list[Cue]) -> list[Cue]:
+    """End every cue when the next one starts; overlapping captions would be stacked on screen."""
+    cues = sorted(cues, key=lambda c: c.start)
+    ends = [min(c.end, following.start) for c, following in zip(cues, cues[1:])] + [c.end for c in cues[-1:]]
+    return [Cue(c.start, end, c.text) for c, end in zip(cues, ends) if end > c.start]
 
 
 _SENTENCE = re.compile(r"(?<=[.!?…])\s+")
@@ -242,7 +251,7 @@ def resolve_provider_name(level: LevelConfig) -> str:
 def get_tts_provider(level: LevelConfig, name: str | None = None) -> TTSProvider:
     name = (name or resolve_provider_name(level)).lower()
     if name == "edge":
-        return EdgeTTSProvider(level.tts_voice, rate=os.getenv("EDGE_TTS_RATE", "+0%"))
+        return EdgeTTSProvider(level.tts_voice, rate=level.speech_rate or os.getenv("EDGE_TTS_RATE") or "+0%")
     if name == "elevenlabs":
         key = os.getenv("ELEVENLABS_API_KEY")
         voice = os.getenv(level.elevenlabs_voice_env) or os.getenv("ELEVENLABS_VOICE")
@@ -297,6 +306,7 @@ def synthesize_script(
 
     parts: list[Path] = []
     cues: list[Cue] = []
+    sentences: list[Cue] = []
     chapters: list[ChapterMark] = []
     offset = 0.0
     for i, section in enumerate(script.sections):
@@ -309,6 +319,7 @@ def synthesize_script(
             end = min(cue.end, duration)
             if end <= cue.start:
                 continue
+            sentences.append(Cue(cue.start + offset, end + offset, " ".join(cue.text.split())))
             for piece in split_long_cue(Cue(cue.start, end, cue.text), max_chars):
                 cues.append(Cue(piece.start + offset, piece.end + offset, piece.text))
         parts.append(part)
@@ -321,10 +332,12 @@ def synthesize_script(
         log.warning("concatenated duration %.2fs differs from summed %.2fs", total, offset)
     validate_chapters(chapters, total)
 
+    cues = without_overlaps(cues)
     srt = out_dir / "captions.srt"
     srt.write_text(format_srt(cues), encoding="utf-8")
     return TTSResult(audio_path=audio, srt_path=srt, duration_s=total, chapters=chapters,
-                     provider=provider.name, voice=provider.voice)
+                     provider=provider.name, voice=provider.voice, cues=cues,
+                     sentences=sentences)
 
 
 __all__ = [

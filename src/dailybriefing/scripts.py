@@ -85,8 +85,6 @@ DRAFT_JSON_SHAPE = {
 }
 
 
-
-
 def strict_object(**properties: dict) -> dict:
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
@@ -219,7 +217,8 @@ class GeminiProvider:
         payload = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
+            "generationConfig": {"responseMimeType": "application/json", "temperature": temperature,
+                                 **({"responseJsonSchema": schema} if schema else {})},
         }
         candidates = [m for m in self._models if (self._api_key, m) not in self.exhausted]
         if not candidates:
@@ -315,6 +314,34 @@ class MockProvider:
         if schema and "checks" in schema["properties"]:  # fact check: everything is supported
             numbers = re.findall(r"^\[(\d+)\]", user, re.MULTILINE)
             return json.dumps({"checks": [{"n": int(n), "verdict": "supported"} for n in numbers]})
+        if schema and "corrections" in schema["properties"]:  # proofreading: nothing to correct
+            return json.dumps({"corrections": [], "unanswerable": []})
+        if schema and "findings" in schema["properties"]:  # neutrality: nothing to report
+            return json.dumps({"findings": []})
+        if schema and "translations" in schema["properties"]:
+            lines = re.findall(r"^\[(\d+)\] (.*)", user, re.MULTILINE)
+            return json.dumps({"translations": [{"n": int(n), "text": f"EN {text}"} for n, text in lines]})
+        if schema and "story_text" in schema["properties"]:
+            return json.dumps({"story_text": " ".join(f"lorem{j % 40}" for j in range(self._profile.episode.digest.story_words))})
+        if schema and "words" in schema["properties"]:
+            return json.dumps({
+                "title": "mock overview", "grammar_note": "mock note", "redemittel": [f"redemittel{i}" for i in range(9)],
+                "words": [{"term": f"term{i}", "gloss": "gloss", "explanation": f"term{i} explanation", "example": f"term{i} example"}
+                          for i in range(self._level.min_vocab_items)],
+                "questions": [{"question": f"question{i}?", "answer": user.rsplit("\n", 1)[-1].split()[i].strip(".")}
+                              for i in range(self._profile.episode.comprehension_questions)]})
+        if schema and "headlines" in schema["properties"]:
+            numbers = re.findall(r"^\[(\d+)\]", user, re.MULTILINE)
+            return json.dumps({"headlines": [{"n": int(n), "text": f"headline {chr(96 + int(n))}"} for n in numbers]})
+        if schema and "verdicts" in schema["properties"]:  # story screening: everything is suitable
+            numbers = re.findall(r"^\[(\d+)\]", user, re.MULTILINE)
+            return json.dumps({"verdicts": [{"n": int(n), "explanation": "", "violates": [], "serious": False} for n in numbers]})
+        if schema and "stories" in schema["properties"]:  # story selection: the first items, one topic each
+            numbers = re.findall(r"^\[(\d+)\]", user, re.MULTILINE)
+            return json.dumps({"stories": [{"items": [int(n)], "category": f"topic{n}", "headline": f"headline {n}",
+                                            "reason": ""} for n in numbers]})
+        if schema and "scenes" in schema["properties"]:  # scene planning: generic pictures are used
+            return json.dumps({"scenes": []})
         sections = self._profile.episode.sections
         target = (self._level.target_words_min + self._level.target_words_max) // 2
         per_section = max(target // len(sections), 10)
@@ -346,7 +373,7 @@ def get_provider(
     *,
     profile: ProfileConfig,
     level: LevelConfig,
-    factsheet: FactSheet,
+    factsheet: FactSheet | None = None,
     client: httpx.Client | None = None,
 ) -> LLMProvider:
     name = (name or os.getenv(PROVIDER_ENV) or DEFAULT_PROVIDER).lower()
@@ -406,6 +433,8 @@ def _length_plan(targets: dict[str, int], current: dict[str, int]) -> str:
 
 
 def _revision_prompt(targets: dict[str, int], previous: ScriptDraft, feedback: list[str]) -> str:
+    ideas = ("explain terms and expressions in simpler words, give more example sentences, recap, and use facts from the "
+             "source that are still missing")
     current = {s.id: count_words(s.text) for s in previous.sections}
     lengths = _length_plan(targets, current)
     problems = "\n".join(f"- {f}" for f in feedback)
@@ -418,13 +447,26 @@ Problems to fix:
 
 Section lengths ({sum(current.values())} words now, {sum(targets.values())} wanted):
 {lengths}
-Do not shorten any section while fixing problems, unless the script is too long. For new sentences: explain terms and expressions in simpler words, give more
-example sentences, recap, and use facts from the source that are still missing. Never add facts, numbers, dates, people
+Do not shorten any section while fixing problems, unless the script is too long. For new sentences: {ideas}. Never add facts, numbers, dates, people
 or opinions that are not in the source.
 
 DRAFT:
 {previous.model_dump_json(indent=1)}
 """
+
+
+_SINGLE_LENGTH = """Reach this length by teaching language, not by adding claims about the news: restate a difficult point in
+   simpler words, explain expressions where they occur, give example sentences, contrast formal and everyday
+   phrasing, and recap."""
+
+
+def _single_guidance(profile: ProfileConfig, level: LevelConfig) -> str:
+    return f"""- First section: frame the topic and announce 3 target words learners should listen for.
+- The section focused on the news: the main, source-grounded narration (the longest section).
+- The vocabulary/grammar section: present at least {level.min_vocab_items} key items with examples, plus a register or grammar note.
+- The context/perspectives section: background and viewpoints that are in the source, who holds them, and how
+  the source words them; then help learners to talk about the topic (useful phrases, questions to think about).
+- Last section: ask {profile.episode.comprehension_questions} listening-comprehension questions and give a short recap prompt."""
 
 
 def build_prompts(
@@ -439,13 +481,14 @@ def build_prompts(
     sections = profile.episode.sections
     n_sections = len(sections)
 
+    spelling = f"Spelling standard: {lang.spelling_note}\n\n" if lang.spelling_note else ""
     system = f"""You write scripts for spoken {lang.name}-language learning episodes for learners at CEFR level {level.id}.
 The output is STUDY MATERIAL for language learners, built around one news story. It is not journalism,
 and it must not give legal, financial or medical advice.
 
 Write all learner-facing text in {lang.name} ({lang.locale}), except vocabulary glosses, which are in English.
 
-Level style for {level.id}: {level.style_instructions}
+{spelling}Level style for {level.id}: {level.style_instructions}
 
 Hard rules:
 1. Facts: use ONLY facts from the provided source. Every number and date you write must appear in the
@@ -460,10 +503,8 @@ Hard rules:
    Never speculate about motives, reactions or consequences. With every date, number and name, state exactly
    the event the source connects it with. Keep who did what: if the source names who is responsible for an
    act or a statement, name them too, and add no judgement or detail of your own.
-4. Total spoken words across all sections: {level.target_words_min}–{level.target_words_max} (about 10 minutes of audio).
-   Reach this length by teaching language, not by adding claims about the news: restate a difficult point in
-   simpler words, explain expressions where they occur, give example sentences, contrast formal and everyday
-   phrasing, and recap.
+4. Total spoken words across all sections: {level.target_words_min}–{level.target_words_max} (about {round(level.target_words_max / 130)} minutes of audio).
+   {_SINGLE_LENGTH}
 5. Plain spoken prose only: no markdown, no bullet characters, no URLs, no stage directions.
 6. Return ONLY a JSON object with this shape:
 {json.dumps(DRAFT_JSON_SHAPE, ensure_ascii=False, indent=2)}
@@ -480,12 +521,7 @@ Hard rules:
 {section_lines}
 
 Section guidance:
-- First section: frame the topic and announce 3 target words learners should listen for.
-- The section focused on the news: the main, source-grounded narration (the longest section).
-- The vocabulary/grammar section: present at least {level.min_vocab_items} key items with examples, plus a register or grammar note.
-- The context/perspectives section: background and viewpoints that are in the source, who holds them, and how
-  the source words them; then help learners to talk about the topic (useful phrases, questions to think about).
-- Last section: ask {profile.episode.comprehension_questions} listening-comprehension questions and give a short recap prompt.
+{_single_guidance(profile, level)}
 
 Also return:
 - "vocabulary": at least {level.min_vocab_items} items (term, English gloss, example sentence).
@@ -553,6 +589,12 @@ def structural_issues(profile: ProfileConfig, level: LevelConfig, draft: ScriptD
     return issues
 
 
+def fix_spelling(profile: ProfileConfig, text: str) -> str:
+    for fix in profile.language.spelling_fixes:
+        text = re.sub(fix.pattern, fix.replace, text)
+    return text
+
+
 def _word_gap(level: LevelConfig, draft: ScriptDraft) -> int:
     """How many words the draft is outside the level's range."""
     words = sum(count_words(s.text) for s in draft.sections)
@@ -572,17 +614,21 @@ def _to_draft(script: BriefingScript) -> ScriptDraft:
 
 def _to_script(profile: ProfileConfig, level: LevelConfig, fs: FactSheet, draft: ScriptDraft, provider: str, attempts: int) -> BriefingScript:
     labels = {s.id: s.label for s in profile.episode.sections}
+
+    def fix(text: str) -> str:
+        return fix_spelling(profile, text)
+
     return BriefingScript(
         profile_id=profile.profile_id,
         level_id=level.id,
         language_code=profile.language.code,
         story_hash=fs.story_hash,
-        title=draft.title,
-        summary=draft.summary,
-        sections=[ScriptSection(id=s.id, label=labels.get(s.id, s.id), text=s.text.strip()) for s in draft.sections],
-        vocabulary=draft.vocabulary,
-        redemittel=draft.redemittel,
-        comprehension_questions=draft.comprehension_questions,
+        title=fix(draft.title),
+        summary=fix(draft.summary),
+        sections=[ScriptSection(id=s.id, label=labels.get(s.id, s.id), text=fix(s.text.strip())) for s in draft.sections],
+        vocabulary=[VocabItem(term=fix(v.term), gloss=v.gloss, example=fix(v.example)) for v in draft.vocabulary],
+        redemittel=[fix(r) for r in draft.redemittel],
+        comprehension_questions=[fix(q) for q in draft.comprehension_questions],
         sources=fs.sources,  # never trust the model with source URLs
         llm_provider=provider,
         attempts=attempts,

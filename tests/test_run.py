@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import yaml
@@ -36,7 +36,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("IMAGE_PROVIDER", "mock")
     for name in ("TTS_PROVIDER_DE_B2", "TTS_PROVIDER_DE_C1", "IMPRESSUM_URL_DE", "SHEET_URL_DE_B2_C1"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(run_mod, "load_dotenv", None, raising=False)
     monkeypatch.setattr(tts, "MIN_CHAPTER_S", 1.0)  # mock sections are ~5 s
     monkeypatch.setattr(tts, "MOCK_WORDS_PER_SECOND", 5.0)
 
@@ -64,7 +63,7 @@ def test_dry_run_end_to_end(env):
     videos = sorted((tmp / "output" / "videos").rglob("*.mp4"))
     assert [v.name.split("_")[-1] for v in videos] == ["B2.mp4", "C1.mp4"]
     panels = list((tmp / "output" / "panels").rglob("panel_*.png"))
-    assert len(panels) == 2  # shared by both levels
+    assert len(panels) == 3  # one per picture section, shared by both levels
 
     sheets = sorted((tmp / "output" / "pages" / "de_b2_c1").glob("*.md"))
     assert [s.name.split("_")[-1] for s in sheets] == ["B2.md", "C1.md"]
@@ -125,6 +124,10 @@ def test_real_run_preflight_fails_without_credentials(env, monkeypatch):
 
 
 def test_real_run_preflight_fails_without_impressum(env, monkeypatch):
+    path = env["tmp"] / "profiles" / "de_b2_c1.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["compliance"]["impressum_scope"] = "all"
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     monkeypatch.setenv("YT_REFRESH_TOKEN_DE_B2_C1", "rt")
     monkeypatch.setenv("YT_CLIENT_ID", "cid")
     monkeypatch.setenv("YT_CLIENT_SECRET", "cs")
@@ -146,3 +149,42 @@ def test_qa_failure_exit_code(env, monkeypatch):
     assert run_mod.main(["--profile", "de_b2_c1", "--dry-run", "--llm", "mock"]) == 2
     assert _statuses(env["db"]) == {"B2": "qa_failed", "C1": "qa_failed"}
     assert not (env["tmp"] / "output" / "videos").exists()
+
+
+def test_overview_end_to_end(env, monkeypatch):
+    """The shipped overview profile, with every provider mocked."""
+    from conftest import SHIPPED_PROFILES
+
+    from dailybriefing import digest
+    from dailybriefing.ingest import FeedItem
+
+    data = yaml.safe_load((SHIPPED_PROFILES / "de_b2_c1.yaml").read_text(encoding="utf-8"))
+    for level in data["levels"]:
+        level["target_words_min"] = 100
+    data["episode"].update(shared_panels=3)
+    assert data["render"]["translation"]
+    data["episode"]["digest"].update(stories=3, min_stories=3, story_words=40)
+    path = env["tmp"] / "profiles" / "de_b2_c1.yaml"
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    now = datetime.now(timezone.utc)
+    items = [FeedItem(title=f"Titel {c}", url=f"https://example.org/{c}", summary="", published_at=now, source_name=c)
+             for c in "abcd"]
+    monkeypatch.setattr(digest, "fetch_feeds", lambda client, profile: items)
+    monkeypatch.setattr(digest, "fetch_article_text", lambda client, url, max_chars: f"Artikel {url[-1]}. " * 80)
+
+    assert run_mod.main(["--profile", "de_b2_c1", "--dry-run", "--llm", "mock", "--levels", "B2"]) == 0
+    assert _statuses(env["db"]) == {"B2": "uploaded"}
+    meta = json.loads(next((env["tmp"] / "output" / "dry-run").rglob("*.upload.json")).read_text(encoding="utf-8"))
+    assert all(f"headline {c}" in meta["description"] for c in "abc")  # one chapter per story
+    assert all(f"https://example.org/{c}" in meta["description"] for c in "abc")
+    subtitles = next((env["tmp"] / "output" / "work").rglob("render_B2/translation.srt"), None) or next(
+        (env["tmp"] / "output").rglob("translation.srt"))
+    assert "EN " in subtitles.read_text(encoding="utf-8")
+    # Same day: nothing new. Next day: the stories already shown are not offered again.
+    assert run_mod.main(["--profile", "de_b2_c1", "--dry-run", "--llm", "mock", "--levels", "B2"]) == 0
+    assert len(env["db"].runs) == 1
+    profile = load_profile_file(path)
+    args = run_mod._parse_args(["--profile", "de_b2_c1", "--llm", "mock"])
+    tomorrow = run_mod.Pipeline(profile, env["db"], run_mod._local_date(profile) + timedelta(days=1), args)
+    with pytest.raises(run_mod.IngestError, match="only 1 suitable"):
+        tomorrow.overview()

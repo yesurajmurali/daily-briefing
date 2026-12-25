@@ -1,6 +1,7 @@
 """Shared editorial cartoon panels, generated once per (profile_id, story_hash).
 
-Providers: ``mock`` (FFmpeg gradients, offline), ``replicate``
+Providers: ``mock`` (FFmpeg gradients, offline), ``cloudflare`` (Workers AI,
+free daily allowance), ``replicate``
 (black-forest-labs/flux-schnell), ``openai`` (Images API). Choose with
 ``$IMAGE_PROVIDER``. Panels are reused by every level of the story.
 """
@@ -8,9 +9,11 @@ Providers: ``mock`` (FFmpeg gradients, offline), ``replicate``
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol
 
@@ -19,29 +22,15 @@ import httpx
 from .config import ProfileConfig
 from .media import run_ffmpeg
 from .models import FactSheet
+from .storyboard import Scene
 
 log = logging.getLogger(__name__)
 
 PROVIDER_ENV = "IMAGE_PROVIDER"
 DEFAULT_PROVIDER = "mock"
 
-# Language-neutral composition beats, cycled across panels.
-BEATS = [
-    "establishing wide shot of the setting of the story",
-    "the people affected, shown as generic anonymous characters",
-    "a symbolic object that represents the core issue",
-    "a close-up detail that explains how it works",
-    "a contrast between two viewpoints, shown visually",
-    "a map-like or diagrammatic metaphor without any text",
-    "everyday life impact on ordinary people",
-    "decision-makers at a meeting table, anonymous figures",
-    "a before-and-after visual metaphor",
-    "a calm reflective scene for reviewing vocabulary",
-    "a forward-looking scene hinting at what happens next",
-    "a friendly closing scene with a notebook and headphones",
-]
 SAFETY_SUFFIX = (
-    "No text, no letters, no captions, no logos, no watermarks. "
+    "No text, no letters, no captions, no logos, no flags, no signature, no watermarks. Full-bleed picture without border or frame. "
     "No recognizable real people or public figures; generic illustrated characters only. No gore."
 )
 
@@ -56,14 +45,8 @@ class ImageProvider(Protocol):
     def generate(self, prompt: str, out_path: Path, index: int) -> None: ...
 
 
-def build_panel_prompts(profile: ProfileConfig, fs: FactSheet) -> list[str]:
-    n = profile.episode.shared_panels
-    topic = fs.title if not fs.summary else f"{fs.title}. {fs.summary[:300]}"
-    return [
-        f"{profile.episode.image_style_prompt} Panel {i + 1} of {n} for a story about: {topic}. "
-        f"Composition: {BEATS[i % len(BEATS)]}. {SAFETY_SUFFIX}"
-        for i in range(n)
-    ]
+def build_panel_prompts(profile: ProfileConfig, scenes: list[Scene]) -> list[str]:
+    return [f"{profile.episode.image_style_prompt} {s.description.strip().rstrip('.')}. {SAFETY_SUFFIX}" for s in scenes]
 
 
 class MockImageProvider:
@@ -132,6 +115,35 @@ class OpenAIImageProvider:
         out_path.write_bytes(base64.b64decode(resp.json()["data"][0]["b64_json"]))
 
 
+class CloudflareProvider:
+    """Workers AI (free daily allowance), FLUX.2 klein in 16:9."""
+
+    name = "cloudflare"
+    URL = "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}"
+    ATTEMPTS = 4
+
+    def __init__(self, account_id: str, token: str, model: str, client: httpx.Client | None = None, *, sleep=time.sleep):
+        self._url, self._token, self._sleep = self.URL.format(account=account_id, model=model), token, sleep
+        self._client = client or httpx.Client(timeout=httpx.Timeout(120, connect=15))
+
+    def generate(self, prompt: str, out_path: Path, index: int) -> None:
+        fields = {"prompt": prompt, "width": "1344", "height": "768", "seed": str(1000 + index)}
+        for attempt in range(1, self.ATTEMPTS + 1):
+            try:
+                resp = self._client.post(self._url, headers={"Authorization": f"Bearer {self._token}"},
+                                         files={k: (None, v) for k, v in fields.items()})
+                error = f"HTTP {resp.status_code}: {resp.text[:300]}" if resp.is_error else ""
+                retry = resp.status_code == 429 or resp.status_code >= 500
+            except httpx.TransportError as exc:
+                error, retry = repr(exc), True
+            if not error:
+                out_path.write_bytes(base64.b64decode(resp.json()["result"]["image"]))
+                return
+            if not retry or attempt == self.ATTEMPTS:
+                raise ImageError(f"Cloudflare {error}")
+            self._sleep(3 * attempt)
+
+
 def get_image_provider(name: str | None = None) -> ImageProvider:
     name = (name or os.getenv(PROVIDER_ENV) or DEFAULT_PROVIDER).lower()
     if name == "mock":
@@ -146,7 +158,13 @@ def get_image_provider(name: str | None = None) -> ImageProvider:
         if not key:
             raise ImageError("OPENAI_API_KEY is not set (IMAGE_PROVIDER=openai)")
         return OpenAIImageProvider(key, os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1"))
-    raise ImageError(f"unknown image provider {name!r} (mock|replicate|openai)")
+    if name == "cloudflare":
+        account, token = os.getenv("CLOUDFLARE_ACCOUNT_ID"), os.getenv("CLOUDFLARE_API_TOKEN")
+        if not account or not token:
+            raise ImageError("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set (IMAGE_PROVIDER=cloudflare)")
+        return CloudflareProvider(account, token,
+                                  os.getenv("CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b"))
+    raise ImageError(f"unknown image provider {name!r} (mock|cloudflare|replicate|openai)")
 
 
 def panel_dir(root: Path, profile_id: str, story_hash: str) -> Path:
@@ -156,24 +174,25 @@ def panel_dir(root: Path, profile_id: str, story_hash: str) -> Path:
 def generate_panels(
     profile: ProfileConfig,
     fs: FactSheet,
+    scenes: list[Scene],
     *,
     root: Path = Path("output"),
     provider: ImageProvider | None = None,
 ) -> list[Path]:
-    """Return the story's panel PNGs, generating only the ones missing."""
+    """One PNG per scene; a picture is reused while provider and prompt stay the same."""
     if fs.profile_id != profile.profile_id:
         raise ImageError("factsheet belongs to a different profile")
+    provider = provider or get_image_provider()
     out = panel_dir(root, profile.profile_id, fs.story_hash)
     out.mkdir(parents=True, exist_ok=True)
-    prompts = build_panel_prompts(profile, fs)
-    (out / "prompts.txt").write_text("\n\n".join(prompts), encoding="utf-8")
-    paths = [out / f"panel_{i:02d}.png" for i in range(len(prompts))]
+    prompts = build_panel_prompts(profile, scenes)
+    paths = [out / f"panel_{i:02d}_{provider.name}_{hashlib.sha256(p.encode()).hexdigest()[:8]}.png"
+             for i, p in enumerate(prompts)]
     missing = [i for i, p in enumerate(paths) if not p.is_file() or p.stat().st_size == 0]
     if missing:
-        provider = provider or get_image_provider()
         log.info("generating %d/%d panels with %s", len(missing), len(paths), provider.name)
-        for i in missing:
-            provider.generate(prompts[i], paths[i], i)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda i: provider.generate(prompts[i], paths[i], i), missing))
     else:
         log.info("reusing %d cached panels for %s", len(paths), fs.story_hash)
     return paths

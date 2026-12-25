@@ -71,6 +71,7 @@ def test_review_rule_can_be_disabled_per_profile(de_profile):
 
 
 def test_impressum_missing_fails_closed(de_profile, monkeypatch):
+    de_profile = _with(de_profile, impressum_scope="all")
     monkeypatch.delenv("IMPRESSUM_URL_DE", raising=False)
     with pytest.raises(ComplianceError, match="IMPRESSUM_URL_DE"):
         resolve_impressum_url(de_profile, "private", dry_run=False)

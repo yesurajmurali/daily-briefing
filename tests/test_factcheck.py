@@ -109,6 +109,8 @@ def test_pipeline_revises_until_facts_are_supported(de_profile, tmp_path, monkey
                     checks.append(1)
                 first = _numbers(user)[0][1]
                 return _answer(user, bad=[first] if len(checks) <= bad_rounds else [])
+            if schema is not None:
+                return super().generate_json(system, user, schema=schema)
             drafts.append(user)
             return super().generate_json(system, user)
 

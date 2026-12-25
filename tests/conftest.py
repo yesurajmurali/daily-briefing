@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -8,7 +10,29 @@ import pytest
 from dailybriefing.config import ProfileConfig, load_profile
 from dailybriefing.models import BriefingScript, FactSheet, ScriptSection, SourceRef, VocabItem
 
-PROFILES = Path(__file__).resolve().parents[1] / "profiles"
+# Fixed copies, so that editing the real profiles does not change what is tested.
+PROFILES = Path(__file__).resolve().parent / "profiles"
+OVERVIEW_PROFILES = PROFILES / "overview"  # news overview with exercises
+SHIPPED_PROFILES = Path(__file__).resolve().parents[1] / "profiles"
+_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "YT_", "SUPABASE", "CLOUDFLARE")
+
+
+@pytest.fixture(autouse=True)
+def no_real_services(monkeypatch):
+    """Tests must never use the developer's accounts: no .env, no credentials, no network."""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    for name in list(os.environ):
+        if any(marker in name for marker in _SECRET_MARKERS):
+            monkeypatch.delenv(name)
+
+    connect = socket.socket.connect
+
+    def local_only(self, address):
+        if isinstance(address, tuple) and address[0] not in ("127.0.0.1", "::1", "localhost"):
+            raise AssertionError(f"test tried to connect to {address[0]}")
+        return connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", local_only)
 
 
 @pytest.fixture

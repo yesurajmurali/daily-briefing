@@ -47,6 +47,20 @@ class NumberFormat(_Strict):
         return self
 
 
+class SpellingFix(_Strict):
+    pattern: str  # Python regex
+    replace: str
+
+    @field_validator("pattern")
+    @classmethod
+    def _regex(cls, v: str) -> str:
+        try:
+            re.compile(v)
+        except re.error as exc:
+            raise ValueError(f"invalid regex {v!r}: {exc}") from exc
+        return v
+
+
 class LanguageConfig(_Strict):
     code: str = Field(min_length=2, max_length=8)
     name: str
@@ -67,6 +81,10 @@ class LanguageConfig(_Strict):
     # (first spelling in month_names), {year}.
     date_format: str
     date_format_no_year: str
+    # Told to the LLM (writing and proofreading), e.g. which national standard applies.
+    spelling_note: str | None = None
+    # Applied to every generated text, independent of the LLM.
+    spelling_fixes: list[SpellingFix] = Field(default_factory=list)
 
     @field_validator("date_format", "date_format_no_year")
     @classmethod
@@ -150,9 +168,11 @@ class LevelConfig(_Strict):
     target_words_max: int = Field(ge=100)
     tts_provider_env: str
     tts_voice: str
+    # Speaking speed of edge-tts relative to normal, e.g. "-15%"; None = EDGE_TTS_RATE or normal.
+    speech_rate: str | None = Field(None, pattern=r"^[+-]\d{1,2}%$")
     elevenlabs_voice_env: str
     style_instructions: str = Field(min_length=10)
-    min_vocab_items: int = Field(5, ge=1)
+    min_vocab_items: int = Field(5, ge=0)
     min_redemittel: int = Field(0, ge=0)
 
     @field_validator("tts_provider_env", "elevenlabs_voice_env")
@@ -172,16 +192,72 @@ class SectionConfig(_Strict):
     label: str = Field(min_length=1)
     # Relative share of the episode's words.
     weight: float = Field(1.0, gt=0)
+    # What is on screen: drawn scenes, the list of headlines, a headline card
+    # followed by scenes, vocabulary cards, question cards or the closing words.
+    visual: Literal["scenes", "headlines", "story", "vocabulary", "questions", "closing"] = "scenes"
+    # News overview: repeated for every story of the day.
+    per_story: bool = False
+
+
+def _placeholders(text: str) -> set[str]:
+    return {name for _, name, _, _ in Formatter().parse(text) if name is not None}
+
+
+class SpokenConfig(_Strict):
+    """Fixed sentences around the news, in the target language."""
+
+    intro: str  # placeholder {date}; the headlines follow
+    transition: str = ""  # after the headlines, before the first story
+    outro: str  # optional placeholder {date}
+    # Only for overviews with exercises:
+    vocabulary_intro: str = ""
+    word: str = "{explanation} {example}"  # placeholders {explanation}, {example}, optionally {term}
+    phrases_intro: str = ""
+    questions_intro: str = ""
+
+    @model_validator(mode="after")
+    def _formats(self) -> "SpokenConfig":
+        if _placeholders(self.intro) != {"date"} or _placeholders(self.word) - {"term"} != {"explanation", "example"}:
+            raise ValueError("intro needs {date}; word needs {explanation} and {example}, optionally {term}")
+        return self
+
+
+class DigestConfig(_Strict):
+    """Daily news overview: several short stories per episode instead of one long one."""
+
+    title: str  # placeholder: {date}
+    spoken: SpokenConfig
+    story_words: int = Field(70, ge=30, le=200)
+    intro_headlines: int | None = Field(None, ge=1)  # how many the greeting reads out; None = all
+    stories: int = Field(5, ge=2, le=15)
+    min_stories: int = Field(3, ge=1)
+    max_per_category: int = Field(2, ge=1)
+    max_serious: int = Field(2, ge=0)  # war, disaster, deaths
+    max_age_hours: int = Field(30, ge=6, le=96)
+    min_article_chars: int = Field(500, ge=100)
+    max_article_chars: int = Field(3500, ge=500)
+    # Days on which a story is not repeated.
+    repeat_after_days: int = Field(3, ge=0, le=14)
+    avoid: list[str] = Field(min_length=1)
+    prefer: list[str] = Field(default_factory=list)
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, v: str) -> str:
+        if _placeholders(v) != {"date"}:
+            raise ValueError("needs exactly the placeholder {date}")
+        return v
 
 
 class EpisodeConfig(_Strict):
     # YouTube requires >= 3 chapters.
     sections: list[SectionConfig] = Field(min_length=3)
     shared_panels: int = Field(12, ge=1, le=50)
-    comprehension_questions: int = Field(3, ge=1, le=10)
+    comprehension_questions: int = Field(3, ge=0, le=10)
     image_style_prompt: str
     # Silence inserted between sections in the final audio.
     section_pause_s: float = Field(0.6, ge=0.0, le=5.0)
+    digest: DigestConfig | None = None
 
     @field_validator("sections")
     @classmethod
@@ -190,6 +266,13 @@ class EpisodeConfig(_Strict):
         if len(ids) != len(set(ids)):
             raise ValueError("section ids must be unique")
         return v
+
+    @model_validator(mode="after")
+    def _digest(self) -> "EpisodeConfig":
+        repeated = sum(s.per_story for s in self.sections)
+        if repeated != (1 if self.digest else 0):
+            raise ValueError("a digest needs exactly one section with per_story: true, other episodes none")
+        return self
 
 
 class FramingHeadings(_Strict):
@@ -203,6 +286,7 @@ class FramingHeadings(_Strict):
     redemittel: str
     level: str
     index_title: str
+    news: str
     impressum: str  # label before the legal-notice link, e.g. "Impressum:"
 
 
@@ -269,8 +353,12 @@ class QAConfig(_Strict):
     # Bare integers 0..N (e.g. "3 Fragen") may appear without a FactSheet match.
     # Set to -1 to require grounding for every number.
     small_integer_allowlist_max: int = Field(5, ge=-1, le=20)
-    # Second LLM pass comparing the script with the article sentence by sentence.
+    # LLM pass that corrects language mistakes and finds unanswerable questions.
+    proofread: bool = True
+    # LLM pass comparing the script with the article sentence by sentence.
     fact_check: bool = True
+    # LLM pass that finds opinions and one-sided wording (news overviews only).
+    neutrality_check: bool = True
     # Script words per fact-check request: smaller is stricter but costs more requests.
     fact_check_batch_words: int = Field(500, ge=50)
 
@@ -279,6 +367,8 @@ class RenderConfig(_Strict):
     # Font family for captions/overlays; must cover the language's script.
     font_family: str = "Noto Sans"
     caption_max_chars: int = Field(84, ge=20, le=200)
+    # Language of a second, smaller subtitle line, e.g. "English"; empty = none.
+    translation: str | None = None
     disclosure_seconds: float = Field(8.0, ge=0.0, le=60.0)
 
 

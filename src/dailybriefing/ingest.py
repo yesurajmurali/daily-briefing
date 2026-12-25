@@ -180,6 +180,22 @@ def build_factsheet(profile: ProfileConfig, item: FeedItem, body: str, *, full_a
     )
 
 
+def fetch_feeds(client: httpx.Client, profile: ProfileConfig) -> list[FeedItem]:
+    """Items of all feeds; a failing feed is skipped, but not all of them."""
+    cfg = profile.ingestion
+    items: list[FeedItem] = []
+    failures = 0
+    for feed_url in cfg.rss_feeds:
+        try:
+            items.extend(fetch_feed(client, feed_url, cfg.source_names.get(feed_url)))
+        except (httpx.HTTPError, IngestError) as exc:
+            failures += 1
+            log.warning("feed %s failed: %s", feed_url, exc)
+    if failures == len(cfg.rss_feeds):
+        raise IngestError(f"all {failures} feeds failed for profile {profile.profile_id}")
+    return items
+
+
 def ingest(
     profile: ProfileConfig,
     *,
@@ -197,17 +213,7 @@ def ingest(
         follow_redirects=True,
     )
     try:
-        items: list[FeedItem] = []
-        failures = 0
-        for feed_url in cfg.rss_feeds:
-            try:
-                items.extend(fetch_feed(client, feed_url, cfg.source_names.get(feed_url)))
-            except (httpx.HTTPError, IngestError) as exc:
-                failures += 1
-                log.warning("feed %s failed: %s", feed_url, exc)
-        if failures == len(cfg.rss_feeds):
-            raise IngestError(f"all {failures} feeds failed for profile {profile.profile_id}")
-
+        items = fetch_feeds(client, profile)
         factsheets: list[FactSheet] = []
         for item in dedupe(items):
             if len(factsheets) >= cfg.max_stories_per_day:

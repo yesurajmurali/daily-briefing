@@ -16,23 +16,30 @@ import json
 import logging
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .cards import CardMaker
 from .config import ConfigError, ProfileConfig, load_profile
 from .db import RETRYABLE_STATUSES, Database, RunRecord, get_database
+from .digest import build_digest, expand_profile
 from .factcheck import apply_claims, check_facts
-from .images import ImageError, generate_panels
+from .images import ImageError, generate_panels, panel_dir
 from .ingest import IngestError, ingest
 from .media import MediaError
 from .models import BriefingScript, FactSheet
 from .net import prefer_ipv4
+from .neutrality import apply_findings, check_neutrality
+from .overview import OverviewWriter
 from .pages import sheet_url, write_sheet
+from .proofread import apply_unanswerable, proofread
 from .qa import QAReport, RiskAssessment, feedback_from_report, run_qa
-from .render import RenderError, render_base, render_episode
+from .render import RenderError, render_episode, render_slides, resolve_font
 from .scripts import LLMUnavailableError, ScriptGenerationError, generate_script, get_provider
-from .tts import TTSError, TTSResult, synthesize_script
+from .storyboard import build_timeline, load_or_plan_scenes
+from .translate import translate_cues
+from .tts import TTSError, TTSResult, format_srt, synthesize_script
 from .uploader import (
     ComplianceError,
     DryRunUploader,
@@ -55,6 +62,13 @@ OUTPUT = Path("output")
 MEDIA_ERRORS = (TTSError, MediaError, RenderError, ImageError)
 
 
+def _headlines(profile: ProfileConfig, title: str, tts: TTSResult) -> list[tuple[float, str]]:
+    """Text of the top bar over time: the headline of the current story, otherwise the title."""
+    stories = {s.id for s in profile.episode.sections if s.visual == "story"}
+    return [(c.start_s if i else 0.0, c.label if c.section_id in stories else title) for i, c in enumerate(tts.chapters)
+            ] or [(0.0, title)]
+
+
 @dataclass
 class LevelJob:
     level_id: str
@@ -65,6 +79,7 @@ class LevelJob:
     video: Path | None = None
     sheet: Path | None = None
     status: str = "qa_passed"
+    fs: FactSheet | None = None  # overview: may have fewer stories than planned
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -88,6 +103,7 @@ def _local_date(profile: ProfileConfig) -> date:
 class Pipeline:
     def __init__(self, profile: ProfileConfig, db: Database, run_date: date, args: argparse.Namespace):
         self.profile, self.db, self.run_date, self.args = profile, db, run_date, args
+        self.base_profile = profile  # self.profile is adapted to the stories of an overview
         self.levels: list[str] = args.levels or profile.level_ids
         self.exit_code = EXIT_OK
         self._uploader: Uploader | None = None
@@ -155,12 +171,25 @@ class Pipeline:
             log.info("today's quota of %d stor%s is already handled", self.profile.ingestion.max_stories_per_day,
                      "y" if self.profile.ingestion.max_stories_per_day == 1 else "ies")
             return []
+        if self.profile.episode.digest:
+            return [(self.overview(), {})]
         factsheets = ingest(self.profile, db=self.db)
         return [(fs, {}) for fs in factsheets[: self.profile.ingestion.max_stories_per_day - len(handled)]]
 
+    def overview(self) -> FactSheet:
+        """Today's news overview, without the stories of the last days."""
+        covered = {}
+        for days in range(1, self.profile.episode.digest.repeat_after_days + 1):
+            for run in self.db.list_runs(self.profile.profile_id, self.run_date - timedelta(days=days)):
+                if run.status not in RETRYABLE_STATUSES and run.details.get("factsheet"):
+                    for story in FactSheet.model_validate(run.details["factsheet"]).stories:
+                        covered[story.headline] = story
+        editor = get_provider(self.args.llm, profile=self.profile, level=self.profile.level(self.levels[0]))
+        return build_digest(self.profile, editor, covered=list(covered.values()))
+
     # -- stage: script + QA --------------------------------------------------
 
-    def script_and_qa(self, fs: FactSheet, level_id: str) -> LevelJob | None:
+    def script_and_qa(self, fs: FactSheet, level_id: str, *, may_drop: bool = True) -> LevelJob | None:
         existing = self.db.get_run(self.run_date, self.profile.profile_id, level_id, fs.story_hash)
         if existing and existing.status in FINAL_STATUSES:
             log.info("[%s] %s already %s — skipping", level_id, fs.story_hash, existing.status)
@@ -169,12 +198,30 @@ class Pipeline:
         provider = get_provider(self.args.llm, profile=self.profile, level=level, factsheet=fs)
         script = report = None
         feedback: list[str] | None = None
-        for _ in range(self.args.qa_retries + 1):
-            script = generate_script(self.profile, level_id, fs, provider=provider, feedback=feedback,
-                                     previous=script)
+        writer = OverviewWriter(self.base_profile, level_id, fs, provider) if fs.stories else None
+        facts_ok: set[str] = writer.fixed_sentences() if writer else set()
+        neutral_ok = set(facts_ok)
+        # Overviews get more rounds: each one only rewrites the parts that failed.
+        rounds = self.args.qa_retries + (3 if writer else 1)
+        for attempt in range(rounds):
+            if writer:
+                script = writer.revise(script, report, drop=attempt >= self.args.qa_retries and may_drop,
+                                       last=attempt == rounds - 1) if script else writer.write()
+                fs, self.profile = writer.fs, writer.profile
+            else:
+                script = generate_script(self.profile, level_id, fs, provider=provider, feedback=feedback,
+                                         previous=script)
             report = run_qa(self.profile, fs, script)
-            if report.passed and self.profile.qa.fact_check:
-                report = apply_claims(report, check_facts(self.profile, fs, script, provider))
+            if report.passed and self.profile.qa.proofread:
+                script, result = proofread(self.profile, script, provider)
+                self.audit(fs, level_id, "proofread", "info", result.model_dump(mode="json"))
+                report = apply_unanswerable(run_qa(self.profile, fs, script), result)
+            if (report.passed or writer) and self.profile.qa.fact_check:
+                report = apply_claims(report, check_facts(self.profile, fs, script, provider,
+                                                          verified=facts_ok if writer else None))
+            if writer and self.profile.qa.neutrality_check:
+                report = apply_findings(report, check_neutrality(self.profile, script, provider,
+                                                                  verified=neutral_ok))
             self.audit(fs, level_id, "qa_report", "pass" if report.passed else "fail", report.model_dump(mode="json"))
             if report.passed:
                 break
@@ -183,7 +230,7 @@ class Pipeline:
         if report.risk.risk_level == "high":
             self.audit(fs, level_id, "risk_assessment", "quarantined", report.risk.model_dump())
 
-        job = LevelJob(level_id=level_id, script=script, risk=report.risk, report=report)
+        job = LevelJob(level_id=level_id, script=script, risk=report.risk, report=report, fs=fs)
         if not report.passed:
             job.status = "qa_failed"
             self.exit_code = max(self.exit_code, EXIT_QA_FAILED)
@@ -227,10 +274,13 @@ class Pipeline:
             return done
 
         try:
-            panels = generate_panels(self.profile, fs, root=OUTPUT)
-            longest = max(j.tts.duration_s for j in done)
-            base = render_base(panels, longest, self.work_dir(fs) / "base.mp4")
-        except MEDIA_ERRORS as exc:
+            font, _ = resolve_font(self.profile)
+            first = done[0]
+            planner = get_provider(self.args.llm, profile=self.profile, level=self.profile.level(first.level_id), factsheet=fs)
+            scenes = load_or_plan_scenes(self.profile, first.script, planner,
+                                         panel_dir(OUTPUT, self.profile.profile_id, fs.story_hash) / "scenes.json")
+            pictures = list(zip(scenes, generate_panels(self.profile, fs, scenes, root=OUTPUT)))
+        except (*MEDIA_ERRORS, ScriptGenerationError) as exc:
             for job in done:
                 self.fail(fs, job.level_id, "render", exc, job.script)
             return []
@@ -240,16 +290,25 @@ class Pipeline:
         videos.mkdir(parents=True, exist_ok=True)
         for job in done:
             try:
+                work = self.work_dir(fs) / job.level_id
+                cards = CardMaker(self.profile, self.profile.level(job.level_id), font, work / "cards")
+                slides = build_timeline(self.profile, job.script, job.tts, pictures, cards)
+                translation = None
+                if self.profile.render.translation:
+                    translation = work / "translation.srt"
+                    translation.write_text(format_srt(translate_cues(self.profile, job.tts.sentences, planner)), encoding="utf-8")
+                base = render_slides(slides, work / "base.mp4")
                 job.video = render_episode(
                     self.profile, job.level_id, base_video=base, audio=job.tts.audio_path,
-                    captions=job.tts.srt_path, headline=fs.title, duration_s=job.tts.duration_s,
+                    captions=job.tts.srt_path, headlines=_headlines(self.profile, fs.title, job.tts), duration_s=job.tts.duration_s,
+                    translation=translation,
                     out_path=videos / f"{fs.story_hash}_{job.level_id}.mp4",
                 )
                 job.status = "rendered"
                 self.save(fs, job, "render", extra={"video_path": str(job.video)})
                 log.info("[%s] rendered %s", job.level_id, job.video)
                 rendered.append(job)
-            except MEDIA_ERRORS as exc:
+            except (*MEDIA_ERRORS, ScriptGenerationError) as exc:
                 self.fail(fs, job.level_id, "render", exc, job.script)
         return rendered
 
@@ -296,11 +355,16 @@ class Pipeline:
 
     def run(self) -> int:
         self.preflight()
-        stories = self.stories()
+        try:
+            stories = self.stories()
+        except ScriptGenerationError as exc:  # the overview is chosen by the LLM
+            log.error("story selection failed: %s", exc)
+            return EXIT_ERROR
         if not stories:
             log.warning("no stories to process for %s", self.profile.profile_id)
             return self.exit_code
         for fs, resumed in stories:
+            self.profile = expand_profile(self.base_profile, fs)
             log.info("story %s: %s (%d facts, %d dates, full_article=%s)",
                      fs.story_hash, fs.title, len(fs.numbers), len(fs.dates), fs.full_article)
             jobs: list[LevelJob] = []
@@ -311,7 +375,7 @@ class Pipeline:
                 if resumed:  # resumed story: don't regenerate levels that already finished
                     continue
                 try:
-                    job = self.script_and_qa(fs, level_id)
+                    job = self.script_and_qa(fs, level_id, may_drop=not jobs)
                 except ScriptGenerationError as exc:
                     self.fail(fs, level_id, "script", exc)
                     if isinstance(exc, LLMUnavailableError):
@@ -319,6 +383,7 @@ class Pipeline:
                         return self.exit_code
                     continue
                 if job:
+                    fs = job.fs or fs
                     jobs.append(job)
             if not jobs or self.args.until == "qa":
                 continue

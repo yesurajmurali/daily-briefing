@@ -43,7 +43,10 @@ Check EVERY numbered sentence on its own. First find the words in the source tha
   discussion phrases, general example sentences that are not about this story, and statements that the source
   does not mention something.
 - "contradicted": the source says something different. Look closely at which date, number, person, nationality
-  or place belongs to which event, at reversed reasons, and at who did or said what. Also use this when the
+  or place belongs to which event, at reversed reasons, at who did or said what, and at how long
+  something lasts (its whole duration is not the time that is left). Also use this when the script states as
+  certain what the source calls probable, presumed or claimed, calls something finished that is not, gives another
+  official level, rank or grade than the source (e.g. "considerable" for the second-highest warning level), or when the
   source names who is responsible for an act and the script hides it behind a vague word.
 - "unsupported": it is about the story, but the source does not say it. This includes invented critics, experts,
   arguments, motives, reactions and consequences, added details or judgements (even a single adjective that
@@ -132,17 +135,32 @@ def _check_batch(provider: LLMProvider, user: str, batch: list[tuple[int, str]],
 
 
 def check_facts(
-    profile: ProfileConfig, fs: FactSheet, script: BriefingScript, provider: LLMProvider, *, max_attempts: int = 2
+    profile: ProfileConfig, fs: FactSheet, script: BriefingScript, provider: LLMProvider, *, max_attempts: int = 3,
+    verified: set[str] | None = None,
 ) -> list[Claim]:
-    """Return unsupported claims; raises (fail closed) if no valid answer is obtained."""
+    """Return unsupported claims; raises (fail closed) if no valid answer is obtained.
+
+    Sentences in ``verified`` are skipped, and newly supported ones are added to it.
+    """
     claims: list[Claim] = []
-    todo = batches(split_sentences(script.all_text()), profile.qa.fact_check_batch_words)
+    verified = set() if verified is None else verified
+    sentences = [s for s in dict.fromkeys(split_sentences(script.all_text())) if s not in verified]
+    todo = batches(sentences, profile.qa.fact_check_batch_words)
     for i, batch in enumerate(todo, start=1):
         log.info("fact check %d/%d (%d sentences)", i, len(todo), len(batch))
         claims += _check_batch(provider, build_user_prompt(profile, fs, batch), batch, max_attempts)
+    verified.update(set(sentences) - {c.quote for c in claims})
     for c in claims:
         log.warning("fact check: %s: %r (%s)", c.verdict, c.quote, c.explanation)
     return claims
+
+
+def check_statements(
+    profile: ProfileConfig, fs: FactSheet, statements: list[str], provider: LLMProvider, *, max_attempts: int = 2
+) -> list[Claim]:
+    """Fact-check single lines (e.g. headlines) against ``fs``."""
+    batch = list(enumerate(statements, start=1))
+    return _check_batch(provider, build_user_prompt(profile, fs, batch), batch, max_attempts)
 
 
 def apply_claims(report: QAReport, claims: list[Claim]) -> QAReport:
