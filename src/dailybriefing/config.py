@@ -269,8 +269,10 @@ class QAConfig(_Strict):
     # Bare integers 0..N (e.g. "3 Fragen") may appear without a FactSheet match.
     # Set to -1 to require grounding for every number.
     small_integer_allowlist_max: int = Field(5, ge=-1, le=20)
-    # Second LLM pass comparing the script with the article (>= 1 extra request).
+    # Second LLM pass comparing the script with the article sentence by sentence.
     fact_check: bool = True
+    # Script words per fact-check request: smaller is stricter but costs more requests.
+    fact_check_batch_words: int = Field(500, ge=50)
 
 
 class RenderConfig(_Strict):

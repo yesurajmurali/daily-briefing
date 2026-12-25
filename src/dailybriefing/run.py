@@ -76,7 +76,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--privacy", choices=["private", "unlisted", "public"], help="override youtube.default_privacy")
     p.add_argument("--until", choices=STAGES, default="upload", help="stop after this stage (default: upload)")
     p.add_argument("--llm", help="override LLM_PROVIDER")
-    p.add_argument("--qa-retries", type=int, default=2, help="revisions after a failed QA (default 2)")
+    p.add_argument("--qa-retries", type=int, default=3, help="revisions after a failed QA (default 3)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args(argv)
 

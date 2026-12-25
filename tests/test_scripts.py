@@ -218,7 +218,7 @@ def test_short_draft_is_expanded_not_restarted(de_profile):
     first, second = provider.prompts[0][1], provider.prompts[1][1]
     assert "REVISE THIS DRAFT" not in first
     assert "REVISE THIS DRAFT" in second and "wort wort wort" in second
-    assert "now 150 words" in second and "750 words now" in second
+    assert "now 150 words, add " in second and "750 words now" in second
 
 
 def test_best_draft_is_kept_when_later_ones_are_worse(de_profile):

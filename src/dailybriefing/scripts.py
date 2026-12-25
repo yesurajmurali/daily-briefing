@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -311,8 +312,9 @@ class MockProvider:
         self._profile, self._level, self._fs = profile, level, factsheet
 
     def generate_json(self, system: str, user: str, *, schema: dict | None = None, temperature: float = 0.7) -> str:
-        if schema and "claims" in schema["properties"]:  # fact check: nothing to report
-            return json.dumps({"claims": []})
+        if schema and "checks" in schema["properties"]:  # fact check: everything is supported
+            numbers = re.findall(r"^\[(\d+)\]", user, re.MULTILINE)
+            return json.dumps({"checks": [{"n": int(n), "verdict": "supported"} for n in numbers]})
         sections = self._profile.episode.sections
         target = (self._level.target_words_min + self._level.target_words_max) // 2
         per_section = max(target // len(sections), 10)
@@ -390,9 +392,22 @@ def section_word_targets(profile: ProfileConfig, level: LevelConfig) -> dict[str
     return {sid: round(total * w / sum(weights.values())) for sid, w in weights.items()}
 
 
+def _length_plan(targets: dict[str, int], current: dict[str, int]) -> str:
+    """Concrete instructions per section: models follow "add 4 sentences" better than a total."""
+    missing = sum(targets.values()) - sum(current.get(sid, 0) for sid in targets)
+    gaps = {sid: max(n - current.get(sid, 0), 0) for sid, n in targets.items()}
+    scale = missing / sum(gaps.values()) if missing > 0 else 0
+    lines = []
+    for sid in targets:
+        words = round(gaps[sid] * scale)
+        plan = f"add {math.ceil(words / 12)} new sentences (about {words} words)" if words >= 10 else "keep this length"
+        lines.append(f"- {sid}: now {current.get(sid, 0)} words, {plan}")
+    return "\n".join(lines)
+
+
 def _revision_prompt(targets: dict[str, int], previous: ScriptDraft, feedback: list[str]) -> str:
     current = {s.id: count_words(s.text) for s in previous.sections}
-    lengths = "\n".join(f"- {sid}: now {current.get(sid, 0)} words, target about {n}" for sid, n in targets.items())
+    lengths = _length_plan(targets, current)
     problems = "\n".join(f"- {f}" for f in feedback)
     return f"""
 REVISE THIS DRAFT. Do not start over: keep what is good, fix the problems below, and return the complete
@@ -403,7 +418,7 @@ Problems to fix:
 
 Section lengths ({sum(current.values())} words now, {sum(targets.values())} wanted):
 {lengths}
-Where a section is too short, add whole sentences: explain terms and expressions in simpler words, give more
+Do not shorten any section while fixing problems, unless the script is too long. For new sentences: explain terms and expressions in simpler words, give more
 example sentences, recap, and use facts from the source that are still missing. Never add facts, numbers, dates, people
 or opinions that are not in the source.
 
@@ -436,14 +451,15 @@ Hard rules:
 1. Facts: use ONLY facts from the provided source. Every number and date you write must appear in the
    FACTS or DATES list, written exactly as listed there (same digits, separators and date format). Do not convert units,
    round, or compute new numbers. Write numbers you don't need as words or leave them out.
-2. Paraphrase: never copy more than {comp.max_verbatim_words - 1} consecutive words from the source. Retell everything
+2. Paraphrase: never copy more than {comp.max_verbatim_words // 2} consecutive words from the source. Retell everything
    in your own words, calibrated to level {level.id}.
 3. Attribute claims to the source (e.g. "according to {factsheet.source_name or 'the source'}") in the target language,
    but vary the wording and name the publisher only a few times in the whole episode.
    Report only viewpoints that the source contains. If it has no opposing view, discuss open questions and
    say that the source does not mention one; never invent critics, experts, supporters or their arguments.
    Never speculate about motives, reactions or consequences. With every date, number and name, state exactly
-   the event the source connects it with.
+   the event the source connects it with. Keep who did what: if the source names who is responsible for an
+   act or a statement, name them too, and add no judgement or detail of your own.
 4. Total spoken words across all sections: {level.target_words_min}–{level.target_words_max} (about 10 minutes of audio).
    Reach this length by teaching language, not by adding claims about the news: restate a difficult point in
    simpler words, explain expressions where they occur, give example sentences, contrast formal and everyday

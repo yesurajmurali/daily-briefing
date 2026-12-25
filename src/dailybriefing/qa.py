@@ -143,6 +143,22 @@ def longest_verbatim_run(script_text: str, source_text: str) -> tuple[int, str]:
     return (len(best), " ".join(best)) if best else (0, "")
 
 
+def copied_passages(script_text: str, source_text: str, min_words: int) -> list[str]:
+    """Every script passage of at least ``min_words`` words found verbatim in the source, longest first."""
+    s = _tokens(script_text)
+    source_grams = _ngrams(_tokens(source_text), min_words)
+    spans: list[list[int]] = []
+    for i in range(len(s) - min_words + 1):
+        if tuple(s[i : i + min_words]) not in source_grams:
+            continue
+        if spans and i <= spans[-1][1] - min_words + 1:  # continues the previous match
+            spans[-1][1] = i + min_words
+        else:
+            spans.append([i, i + min_words])
+    passages = dict.fromkeys(" ".join(s[a:b]) for a, b in spans)
+    return sorted(passages, key=lambda p: -len(p.split()))
+
+
 # --------------------------------------------------------------------------- #
 # Risk quarantine
 # --------------------------------------------------------------------------- #
@@ -223,10 +239,12 @@ def run_qa(profile: ProfileConfig, fs: FactSheet, script: BriefingScript) -> QAR
     ratio = overlap_ratio(text, source, profile.qa.overlap_ngram_size)
     run_len, run_text = longest_verbatim_run(text, source)
     if ratio > comp.max_source_overlap_ratio:
-        issues.append(QAIssue(code="source_overlap", message=f"overlap {ratio:.3f} > {comp.max_source_overlap_ratio}"))
+        issues.append(QAIssue(code="source_overlap", message=f"overlap {ratio:.3f} > {comp.max_source_overlap_ratio}",
+                              detail={"excerpts": copied_passages(text, source, comp.max_verbatim_words // 2 + 1)[:12]}))
     if run_len > comp.max_verbatim_words:
         issues.append(QAIssue(code="verbatim_run", message=f"{run_len} consecutive source words > {comp.max_verbatim_words}",
-                              detail={"excerpt": run_text}))
+                              detail={"excerpt": run_text,
+                                      "excerpts": copied_passages(text, source, comp.max_verbatim_words + 1)}))
 
     risk = assess_risk(profile, fs, script)
 
@@ -252,7 +270,6 @@ def feedback_from_report(report: QAReport) -> list[str]:
         notes.append(f"Remove or replace these numbers, which are not in FACTS: {report.ungrounded_numbers}")
     if report.ungrounded_dates:
         notes.append(f"Remove these dates, which are not in DATES: {report.ungrounded_dates}")
-    for i in report.issues:
-        if i.code == "verbatim_run":
-            notes.append(f"Rephrase this copied passage in your own words: \"{i.detail.get('excerpt', '')}\"")
+    copied = dict.fromkeys(e for i in report.issues for e in i.detail.get("excerpts", []))
+    notes += [f'Rephrase this copied passage with different words and sentence structure: "{e}"' for e in copied]
     return notes

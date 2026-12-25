@@ -111,6 +111,17 @@ def test_overlap_ratio_threshold(de_profile):
     assert "source_overlap" in codes(report)
 
 
+def test_every_copied_passage_is_reported(de_profile):
+    fs = make_factsheet(de_profile)
+    words = ARTICLE_DE.split()
+    first, second = " ".join(words[:14]), " ".join(words[-15:])
+    report = run_qa(de_profile, fs, make_script(de_profile, fs, "B2", main_text=f"{first} dazwischen eigenes {second}"))
+    issue = next(i for i in report.issues if i.code == "verbatim_run")
+    assert len(issue.detail["excerpts"]) == 2
+    notes = "\n".join(feedback_from_report(report))
+    assert all(e in notes for e in issue.detail["excerpts"])
+
+
 def test_overlap_helpers():
     assert overlap_ratio("a b c d e", "a b c d e", 5) == 1.0
     assert overlap_ratio("a b c d e", "x y z", 5) == 0.0
